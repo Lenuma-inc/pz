@@ -520,7 +520,7 @@ pub const Runtime = struct {
             self.combined[len + 2] = .{
                 .name = "codemode",
                 .kind = .mcp,
-                .spec = .{ .kind = .mcp, .desc = "Run a JavaScript body for MCP workflows. Use await tools.mcp({op, server, query, name}) to discover and await tools.mcp_call({name, args}) to invoke a discovered tool. Calls are sequential and use normal approvals. Intermediate results are JSON inside the script. Return a short value or use text(value).", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"maxLength\":32768}},\"required\":[\"code\"],\"additionalProperties\":false}", .out = .{ .max_bytes = text_max_bytes, .stream = false }, .timeout_ms = 120000, .destructive = false },
+                .spec = .{ .kind = .mcp, .desc = "Batch MCP discovery and calls in a JavaScript body: use await tools.mcp({op, server, query, name}) to discover and await tools.mcp_call({name, args}) to invoke a discovered tool. Calls are sequential and use normal approvals; intermediate results are JSON in the script. Codemode cannot read or edit workspace files and is not a shell or file-edit replacement. For workspace changes, call edit/patch/write directly so validation and diffs are preserved. Return a short value or use text(value).", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"maxLength\":32768}},\"required\":[\"code\"],\"additionalProperties\":false}", .out = .{ .max_bytes = text_max_bytes, .stream = false }, .timeout_ms = 120000, .destructive = false },
                 .dispatch = &self.dispatch,
             };
             len += 3;
@@ -768,7 +768,7 @@ pub const Runtime = struct {
                 .kind = .bash,
                 .spec = .{
                     .kind = .bash,
-                    .desc = "Run bash command. Do not use bash to access protected agent config paths under .pz: sandbox escalation does not authorize that access. Use read and edit/write/patch instead; config modifications have a separate harness approval flow.",
+                    .desc = "Run builds, tests and shell commands. For ordinary manual workspace edits, call edit/patch/write directly; do not use sed, Python, perl or shell redirection to bypass their validation and reviewable diffs. Scripts are appropriate for generated output or bulk transformations; inspect the complete diff of affected files afterward. Codemode is only for MCP workflows, not workspace edits. Do not use bash to access protected agent config paths under .pz: sandbox escalation does not authorize that access. Use read and edit/write/patch instead; config modifications have a separate harness approval flow.",
                     .params = bash_params[0..],
                     .out = .{
                         .max_bytes = @intCast(self.max_bytes),
