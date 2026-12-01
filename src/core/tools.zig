@@ -96,6 +96,7 @@ pub const CancelSrc = struct {
 };
 
 pub const Call = struct {
+    codemode_child: bool = false,
     config_approved: bool = false,
     id: []const u8,
     kind: Kind,

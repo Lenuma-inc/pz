@@ -11,9 +11,68 @@ const c = struct {
     extern fn pz_js_eval(p: *pz_js, source: [*:0]const u8, len: usize, filename: [*:0]const u8) c_int;
     extern fn pz_js_load(p: *pz_js, source: [*:0]const u8, len: usize, filename: [*:0]const u8) c_int;
     extern fn pz_js_call(p: *pz_js, request: [*]const u8, len: usize) ?[*:0]u8;
+    extern fn pz_js_run_script(p: *pz_js, source: [*:0]const u8, len: usize, ctx: *anyopaque, host_call: ScriptCall, host_cancel: ScriptCancel) ?[*:0]u8;
     extern fn pz_js_error(p: *pz_js) [*:0]const u8;
     extern fn pz_js_free_string(s: [*:0]u8) void;
 };
+pub const ScriptCall = *const fn (*anyopaque, [*]const u8, usize, *usize) callconv(.c) ?[*]const u8;
+pub const ScriptCancel = *const fn (*anyopaque) callconv(.c) c_int;
+pub const ScriptResult = struct { output: []const u8, isError: bool };
+
+const codemode_bootstrap =
+    \\(source => async host => {
+    \\    const parse = JSON.parse;
+    \\    const stringify = JSON.stringify;
+    \\    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    \\    let output = "";
+    \\    function text(value) {
+    \\        const line = typeof value === "string" ? value : stringify(value);
+    \\        if (line === undefined) return;
+    \\        const remaining = 8192 - output.length;
+    \\        if (remaining <= 0) return;
+    \\        const next = (output ? "\n" : "") + line;
+    \\        output += next.length > remaining
+    \\            ? next.slice(0, Math.max(0, remaining - 1)) + "…"
+    \\            : next;
+    \\    }
+    \\    async function call(name, args) {
+    \\        const reply = parse(host(stringify({ name, args })));
+    \\        if (reply.isError) throw new Error(reply.output.slice(0, 2048));
+    \\        return parse(reply.output);
+    \\    }
+    \\    const tools = Object.freeze({
+    \\        mcp: args => call("mcp", args),
+    \\        mcp_call: args => call("mcp_call", args),
+    \\    });
+    \\    const log = (...values) => values.forEach(text);
+    \\    const console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
+    \\    const run = new AsyncFunction("tools", "text", "console", '"use strict";\n' + source);
+    \\    try {
+    \\        text(await run(tools, text, console));
+    \\        return stringify({ output, isError: false });
+    \\    } catch (err) {
+    \\        text("Script failed: " + String(err).slice(0, 2048));
+    \\        return stringify({ output, isError: true });
+    \\    }
+    \\})
+;
+
+pub fn runScript(alloc: std.mem.Allocator, code: []const u8, ctx: *anyopaque, call: ScriptCall, cancel: ScriptCancel) !ScriptResult {
+    if (code.len > 32 * 1024) return error.ScriptTooLarge;
+    const quoted = try std.json.Stringify.valueAlloc(alloc, code, .{});
+    defer alloc.free(quoted);
+    const source = try std.fmt.allocPrintSentinel(alloc, "{s}({s})", .{ codemode_bootstrap, quoted }, 0);
+    defer alloc.free(source);
+    const runtime = c.pz_js_create() orelse return error.OutOfMemory;
+    defer c.pz_js_destroy(runtime);
+    const raw = c.pz_js_run_script(runtime, source.ptr, source.len, ctx, call, cancel) orelse
+        return .{ .output = try alloc.dupe(u8, std.mem.span(c.pz_js_error(runtime))), .isError = true };
+    defer c.pz_js_free_string(raw);
+    const parsed = try std.json.parseFromSlice(ScriptResult, alloc, std.mem.span(raw), .{});
+    defer parsed.deinit();
+    return .{ .output = try alloc.dupe(u8, parsed.value.output), .isError = parsed.value.isError };
+}
+
 pub const max_tools = 64;
 const max_bytes = 1024 * 1024;
 

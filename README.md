@@ -33,7 +33,7 @@ even with debug info retained.
 - **Image rendering** — Kitty graphics protocol support in terminal
 - **Slash commands** — `/model`, `/fork`, `/export`, `/compact`, `/share`, `/tree`, and more
 - **Autocomplete dropdown** — fuzzy-filtered command and file path completion
-- **18 built-in tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `ask`, `web`, `skill`, `agent`, `patch`, `todo`, `github`, `swarm`, `ffmpeg`, `lsp`, `mcp`
+- **20 built-in tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `ask`, `web`, `skill`, `agent`, `patch`, `todo`, `github`, `swarm`, `ffmpeg`, `lsp`, `mcp`, `mcp_call`, `codemode`
 - **Skills** — discoverable `/skillname` slash commands with frontmatter, registry, and policy gating
 - **Session management** — persist, resume, fork, name, export, share as gist
 - **OpenAI OAuth + API key auth** — automatic token refresh for Codex/OpenAI authentication
@@ -341,6 +341,19 @@ prevents configured MCP servers from starting and hides their tools. `lsp: false
 disables language servers and hides the LSP tool. Existing `mcpServers` settings
 can remain in the file; set `mcp` back to `true` to re-enable them. To re-enable
 LSP, set `lsp` to `true` for defaults or restore its server settings object.
+
+MCP servers connect on demand. Use `mcp` to list configured servers, search a
+named server, and describe one tool's input schema. Use `mcp_call` to run the
+discovered tool through the normal approval path. Tool schemas are loaded
+only when requested, and call output is capped at 8 KiB.
+
+With MCP servers configured, `codemode` takes a JSON argument with a `code`
+string containing an async JavaScript body. For example, after discovering
+a tool with `tools.mcp({op: "search", server: "example"})`, call it with
+`await tools.mcp_call({name, args})` and return the fields you need.
+Scripts run up to 16 sequential MCP operations through normal approval.
+Intermediate JSON results stay in the script. The final output is capped
+at 8 KiB. The runtime has a two-minute deadline and a 16 MiB heap limit.
 
 Fetching returns readable Markdown: article text, links, tables, numbered lists
 and code. Navigation, scripts and sidebar noise are removed. Article JSON becomes

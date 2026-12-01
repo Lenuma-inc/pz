@@ -281,7 +281,7 @@ pub const Runtime = struct {
     mcp: ?*@import("../mcp.zig").Manager = null,
     lsp: ?@import("../lsp.zig").Manager = null,
     plugins: ?*@import("../plugins.zig").Manager = null,
-    combined: [18 + @import("../mcp.zig").max_tools + @import("../plugins.zig").max_tools]tools.Entry = undefined,
+    combined: [20 + @import("../plugins.zig").max_tools]tools.Entry = undefined,
 
     const DispatchBind = tools.Dispatch.Bind(Runtime, dispatchRun);
 
@@ -304,18 +304,28 @@ pub const Runtime = struct {
     pub fn registry(self: *Runtime) tools.Registry {
         self.rebuildEntries();
         const base = self.activeEntries();
-        const external = if (self.mcp != null and self.tool_mask != 0) self.mcp.?.entries.items else &.{};
         @memcpy(self.combined[0..base.len], base);
-        @memcpy(self.combined[base.len..][0..external.len], external);
-        var len = base.len + external.len;
-        if (self.mcp != null and self.tool_mask != 0) {
+        var len = base.len;
+        if (self.mcp != null and self.mcp.?.hasServers() and self.tool_mask != 0) {
             self.combined[len] = .{
                 .name = "mcp",
                 .kind = .mcp,
-                .spec = .{ .kind = .mcp, .desc = "List configured MCP servers and tools, or describe a registered remote tool by name to retrieve its inputSchema. Does not expose secrets or execute remote tools.", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"list\",\"describe\"]},\"name\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}},\"required\":[\"op\"],\"additionalProperties\":false}", .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 2000, .destructive = false },
+                .spec = .{ .kind = .mcp, .desc = "Discover MCP tools. List configured servers, search a named server for tools (empty query lists its tools), or describe a discovered tool to get its input schema. Use mcp_call to run it.", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"list\",\"search\",\"describe\"]},\"server\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}},\"required\":[\"op\"],\"additionalProperties\":false}", .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 300000, .destructive = false },
                 .dispatch = &self.dispatch,
             };
-            len += 1;
+            self.combined[len + 1] = .{
+                .name = "mcp_call",
+                .kind = .mcp,
+                .spec = .{ .kind = .mcp, .desc = "Run a discovered MCP tool by name with its arguments object.", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\",\"args\"],\"additionalProperties\":false}", .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 300000, .destructive = true },
+                .dispatch = &self.dispatch,
+            };
+            self.combined[len + 2] = .{
+                .name = "codemode",
+                .kind = .mcp,
+                .spec = .{ .kind = .mcp, .desc = "Run a JavaScript body for MCP workflows. Use await tools.mcp({op, server, query, name}) to discover and await tools.mcp_call({name, args}) to invoke a discovered tool. Calls are sequential and use normal approvals. Intermediate results are JSON inside the script. Return a short value or use text(value).", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"maxLength\":32768}},\"required\":[\"code\"],\"additionalProperties\":false}", .out = .{ .max_bytes = text_max_bytes, .stream = false }, .timeout_ms = 120000, .destructive = false },
+                .dispatch = &self.dispatch,
+            };
+            len += 3;
         }
         if (self.lsp != null and (self.tool_mask & mask_read) != 0) {
             self.combined[len] = .{
@@ -411,10 +421,10 @@ pub const Runtime = struct {
         std.debug.assert(self.mcp == null);
         const manager = try @import("../mcp.zig").Manager.create(self.alloc, raw);
         errdefer manager.destroy();
-        if (self.plugins) |plugins| {
-            for (manager.entries.items) |entry| {
-                for (plugins.entries.items) |plugin| {
-                    if (std.mem.eql(u8, entry.name, plugin.name)) return error.DuplicatePluginTool;
+        if (manager.hasServers()) {
+            if (self.plugins) |plugins| {
+                for (plugins.entries.items) |entry| {
+                    if (std.mem.eql(u8, entry.name, "mcp") or std.mem.eql(u8, entry.name, "mcp_call") or std.mem.eql(u8, entry.name, "codemode")) return error.DuplicatePluginTool;
                 }
             }
         }
@@ -772,7 +782,7 @@ pub const Runtime = struct {
             .github => github.run(self.alloc, self.max_bytes, self.egress, call),
             .swarm => self.runSwarm(call),
             .ffmpeg => ffmpeg.run(self.alloc, self.max_bytes, call),
-            .mcp => self.runMcpList(call), // Remote entries have their own dispatch context.
+            .mcp => self.runMcp(call),
             .lsp => self.runLsp(call),
         };
         return self.withDiagnostics(call, result);
@@ -821,24 +831,40 @@ pub const Runtime = struct {
         return @import("../mcp.zig").reportAlloc(self.alloc, self.mcp);
     }
 
-    fn runMcpList(self: *Runtime, call: tools.Call) !tools.Result {
-        const parsed = try std.json.parseFromSlice(struct { op: enum { list, describe }, name: ?[]const u8 = null, offset: ?usize = null, limit: ?usize = null }, self.alloc, call.args.mcp.arguments, .{});
+    fn runMcp(self: *Runtime, call: tools.Call) !tools.Result {
+        const mcp = @import("../mcp.zig");
+        const manager = self.mcp orelse return error.McpServerNotFound;
+        if (std.mem.eql(u8, call.args.mcp.name, "mcp_call")) {
+            const parsed = try std.json.parseFromSlice(struct { name: []const u8, args: std.json.Value }, self.alloc, call.args.mcp.arguments, .{});
+            defer parsed.deinit();
+            return manager.callTool(parsed.value.name, parsed.value.args, call, if (call.codemode_child) @import("../mcp.zig").max_frame else @min(self.max_bytes, text_max_bytes));
+        }
+        const parsed = try std.json.parseFromSlice(struct {
+            op: enum { list, search, describe },
+            server: ?[]const u8 = null,
+            query: []const u8 = "",
+            name: ?[]const u8 = null,
+            offset: ?usize = null,
+            limit: ?usize = null,
+        }, self.alloc, call.args.mcp.arguments, .{});
         defer parsed.deinit();
-        const raw = switch (parsed.value.op) {
-            .list => blk: {
-                if (parsed.value.name != null) return error.InvalidToolArgs;
-                if (parsed.value.offset != null or parsed.value.limit != null)
-                    break :blk try @import("../mcp.zig").reportPageAlloc(self.alloc, self.mcp, parsed.value.offset orelse 0, parsed.value.limit orelse 64);
-                break :blk try self.mcpReport();
+        const args = parsed.value;
+        const raw = switch (args.op) {
+            .list => if (args.offset != null or args.limit != null)
+                try mcp.reportPageAlloc(self.alloc, manager, args.offset orelse 0, args.limit orelse 64, call.cancel)
+            else
+                try mcp.serversAlloc(self.alloc, manager),
+            .search => blk: {
+                const server = args.server orelse return error.InvalidToolArgs;
+                const limit = args.limit orelse 8;
+                if (limit == 0 or limit > 16) return error.InvalidToolArgs;
+                try manager.loadTools(server, call.cancel);
+                break :blk try mcp.searchAlloc(self.alloc, manager, server, args.query, args.offset orelse 0, limit);
             },
-            .describe => blk: {
-                if (parsed.value.offset != null or parsed.value.limit != null) return error.InvalidToolArgs;
-                break :blk try @import("../mcp.zig").describeAlloc(self.alloc, self.mcp, parsed.value.name orelse return error.InvalidToolArgs);
-            },
+            .describe => try mcp.describeAlloc(self.alloc, manager, args.name orelse return error.InvalidToolArgs),
         };
         defer self.alloc.free(raw);
-        if ((parsed.value.op == .describe or parsed.value.offset != null or parsed.value.limit != null) and raw.len > self.max_bytes)
-            return error.McpInventoryTooLarge;
+        if (raw.len > self.max_bytes) return error.McpInventoryTooLarge;
         return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply(raw, self.max_bytes));
     }
 
@@ -1972,7 +1998,7 @@ test "MCP external executables cannot bypass a verified sandbox policy" {
     try std.testing.expectEqual(@as(usize, 16), rt.registry().entries.len);
 }
 
-test "MCP agent inventory tool lists failed servers and respects tools none" {
+test "MCP agent inventory lists servers without connecting and respects tools none" {
     const a = std.testing.allocator;
     var rt = Runtime.init(.{ .alloc = a });
     defer rt.deinit();
@@ -1988,7 +2014,7 @@ test "MCP agent inventory tool lists failed servers and respects tools none" {
     const result = try entry.dispatch.run(call, &sink.sink);
     defer rt.deinitResult(result);
     try std.testing.expect(std.mem.indexOf(u8, result.out[0].chunk, "linux") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.out[0].chunk, "failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.out[0].chunk, "disconnected") != null);
     rt.tool_mask = 0;
     try std.testing.expectEqual(@as(usize, 0), rt.registry().entries.len);
 }

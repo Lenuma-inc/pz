@@ -428,7 +428,7 @@ const PolicyToolDispatch = struct {
 };
 
 const PolicyToolRegistry = struct {
-    const max_tools = 18 + @import("../core/mcp.zig").max_tools + @import("../core/plugins.zig").max_tools;
+    const max_tools = 20 + @import("../core/plugins.zig").max_tools;
     ctxs: [max_tools]PolicyToolDispatch = undefined,
     entries: [max_tools]core.tools.Entry = undefined,
     reg: core.tools.Registry = undefined,
@@ -16592,10 +16592,10 @@ test "MCP startup section renders server status alongside skills style" {
         try text.writer.print("{s}\n", .{line});
     }
     try std.testing.expect(std.mem.indexOf(u8, text.written(), "[MCP]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "linux-mcp-server (failed:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "linux-mcp-server (disconnected") != null);
 }
 
-test "MCP startup slash command handles inventories larger than four KiB" {
+test "MCP startup slash list reports disconnected servers without loading tools" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16624,14 +16624,14 @@ test "MCP startup slash command handles inventories larger than four KiB" {
         defer manager.destroy();
         const inventory = try @import("../core/mcp.zig").reportAlloc(a, manager);
         defer a.free(inventory);
-        try std.testing.expect(inventory.len > 4096);
+        try std.testing.expect(std.mem.indexOf(u8, inventory, "disconnected") != null);
     }
     var input = std.Io.Reader.fixed("/quit\n");
     var output = std.Io.Writer.Allocating.init(a);
     defer output.deinit();
     const sid = try execWithIo(a, cfg, &input, &output.writer);
     defer a.free(sid);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "MCP-LARGE-OUTPUT-END") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "MCP-LARGE-OUTPUT-END") == null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "WriteFailed") == null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "MCP-STDERR-MUST-NOT-REACH-TUI") == null);
 }

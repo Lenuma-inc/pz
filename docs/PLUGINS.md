@@ -141,10 +141,9 @@ plugin runtime. Existing native argument adapters remain compatible. See the
 ### MCP discovery proxies
 
 An extension of the native `mcp` inventory tool may declare `mcpProxy: true`.
-This explicit capability omits remote MCP schemas from model-facing tool
-requests without removing entries from the registry. It does not hide native
-or plugin-defined tools; both can internally share kind `mcp`, so the host
-checks remote provenance rather than relying on the kind or name prefix.
+The native MCP registry exposes discovery and call tools. Remote schemas are
+retrieved individually on demand. The capability lets a workflow route calls
+to discovered remote tools.
 
 Such an extension may include a routed workflow request:
 
@@ -152,8 +151,8 @@ Such an extension may include a routed workflow request:
 { workflow: true, requests: [{ tool: exactPublicMcpName, args: remoteArgs }] }
 ```
 
-`tool` must resolve to a registered remote MCP entry. The same native parsing,
-authorization, hooks and approval path executes under that entry's real name.
+`tool` must resolve to a discovered remote MCP entry. Calls go through the
+native `mcp_call` approval path with the remote tool name in the arguments.
 Routing to builtins, plugin-defined tools, other extensions, or unavailable
 targets is rejected. Other extensions retain same-target native argument
 requests. Remote arguments must be objects and cannot contain extension or

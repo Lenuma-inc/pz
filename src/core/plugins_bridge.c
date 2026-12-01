@@ -5,9 +5,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
-struct pz_js { JSRuntime *rt; JSContext *ctx; JSValue dispatch; long long deadline; char error[2048]; };
+struct pz_js { JSRuntime *rt; JSContext *ctx; JSValue dispatch; long long deadline; void *host; pz_js_host_call host_call; pz_js_host_cancel host_cancel; char error[2048]; };
 static long long milliseconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
-static int interrupt(JSContext *ctx, void *opaque) { (void)ctx; return milliseconds() >= ((pz_js *)opaque)->deadline; }
+static int interrupt(JSContext *ctx, void *opaque) {
+    (void)ctx;
+    pz_js *p = opaque;
+    return milliseconds() >= p->deadline || (p->host_cancel && p->host_cancel(p->host));
+}
 static void failure(pz_js *p) {
     JSValue e = JS_GetException(p->ctx);
     const char *s = JS_ToCString(p->ctx, e);
@@ -21,15 +25,15 @@ static JSValue settle(pz_js *p, JSValue value) {
         JSPromiseStateEnum state = JS_PromiseState(p->ctx, value);
         if (state == JS_PROMISE_PENDING) {
             JSContext *job_ctx = NULL;
-            if (milliseconds() >= p->deadline) {
+            if (interrupt(p->ctx, p)) {
                 JS_FreeValue(p->ctx, value);
-                return JS_ThrowInternalError(p->ctx, "Plugin microtask deadline exceeded");
+                return JS_ThrowInternalError(p->ctx, "JavaScript execution cancelled or timed out");
             }
             int ran = JS_ExecutePendingJob(p->rt, &job_ctx);
             if (ran > 0) continue;
             JS_FreeValue(p->ctx, value);
             if (ran < 0 && job_ctx) return JS_Throw(p->ctx, JS_GetException(job_ctx));
-            return JS_ThrowInternalError(p->ctx, "Plugin Promise requires unavailable asynchronous host APIs");
+            return JS_ThrowInternalError(p->ctx, "Promise cannot resolve without unavailable host APIs");
         }
         JSValue result = JS_PromiseResult(p->ctx, value);
         JS_FreeValue(p->ctx, value);
@@ -99,18 +103,54 @@ int pz_js_load(pz_js *p, const char *source, size_t len, const char *filename) {
     JS_FreeValue(p->ctx, factory);
     return 0;
 }
+static char *copy_result(pz_js *p, JSValue v) {
+    if (JS_IsException(v)) { failure(p); return NULL; }
+    size_t n; const char *s = JS_ToCStringLen(p->ctx, &n, v); char *out = NULL;
+    if (!s) failure(p);
+    else if (n > 1024 * 1024) snprintf(p->error, sizeof(p->error), "JavaScript output exceeds 1 MiB");
+    else { out = malloc(n + 1); if (out) { memcpy(out, s, n); out[n] = 0; } else snprintf(p->error, sizeof(p->error), "Out of memory copying plugin result"); }
+    if (s) JS_FreeCString(p->ctx, s); JS_FreeValue(p->ctx, v); return out;
+}
+
 char *pz_js_call(pz_js *p, const char *request, size_t len) {
     JS_UpdateStackTop(p->rt);
     p->deadline = milliseconds() + 1000;
     JSValue arg = JS_NewStringLen(p->ctx, request, len);
     JSValue v = JS_Call(p->ctx, p->dispatch, JS_UNDEFINED, 1, &arg); JS_FreeValue(p->ctx, arg);
     v = settle(p, v);
-    if (JS_IsException(v)) { failure(p); return NULL; }
-    size_t n; const char *s = JS_ToCStringLen(p->ctx, &n, v); char *out = NULL;
-    if (!s) failure(p);
-    else if (n > 1024 * 1024) snprintf(p->error, sizeof(p->error), "Plugin output exceeds 1 MiB");
-    else { out = malloc(n + 1); if (out) { memcpy(out, s, n); out[n] = 0; } else snprintf(p->error, sizeof(p->error), "Out of memory copying plugin result"); }
-    if (s) JS_FreeCString(p->ctx, s); JS_FreeValue(p->ctx, v); return out;
+    return copy_result(p, v);
+}
+
+static JSValue call_host(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    pz_js *p = JS_GetContextOpaque(ctx);
+    if (argc != 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "Expected a JSON tool request");
+    if (interrupt(ctx, p)) return JS_ThrowInternalError(ctx, "Codemode cancelled or timed out");
+    size_t len, out_len = 0;
+    const char *input = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!input) return JS_EXCEPTION;
+    const char *output = p->host_call(p->host, input, len, &out_len);
+    JS_FreeCString(ctx, input);
+    if (!output) return JS_ThrowInternalError(ctx, "Codemode host call failed");
+    if (interrupt(ctx, p)) return JS_ThrowInternalError(ctx, "Codemode cancelled or timed out");
+    return JS_NewStringLen(ctx, output, out_len);
+}
+
+char *pz_js_run_script(pz_js *p, const char *source, size_t len, void *opaque,
+                       pz_js_host_call host_call, pz_js_host_cancel host_cancel) {
+    JS_UpdateStackTop(p->rt);
+    p->host = opaque;
+    p->host_call = host_call;
+    p->host_cancel = host_cancel;
+    p->deadline = milliseconds() + 120000;
+    JS_SetContextOpaque(p->ctx, p);
+    JSValue fn = JS_Eval(p->ctx, source, len, "codemode.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(fn)) return copy_result(p, fn);
+    JSValue host = JS_NewCFunction(p->ctx, call_host, "callTool", 1);
+    JSValue result = JS_IsException(host) ? host : JS_Call(p->ctx, fn, JS_UNDEFINED, 1, &host);
+    if (!JS_IsException(host)) JS_FreeValue(p->ctx, host);
+    JS_FreeValue(p->ctx, fn);
+    return copy_result(p, settle(p, result));
 }
 const char *pz_js_error(pz_js *p) { return p->error; }
 void pz_js_free_string(char *s) { free(s); }

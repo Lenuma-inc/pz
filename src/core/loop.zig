@@ -398,6 +398,7 @@ pub const Opts = struct {
     approval: ?ApprovalCtx = null,
     approver: ?*Approver = null,
     auto_approve: bool = false,
+    codemode_child: bool = false,
     /// Skip <untrusted-input> wrapping on user prompts and prompt_guard
     /// system injection. Required for OAuth API compatibility.
     skip_prompt_guard: bool = false,
@@ -1864,6 +1865,7 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
     };
     const call: tools.Call = .{
         .config_approved = config_approved and opts.approver != null,
+        .codemode_child = opts.codemode_child,
         .id = tc.id,
         .kind = entry.kind,
         .args = parsed_args,
@@ -1883,7 +1885,11 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
     };
 
     try pluginLifecycle(opts, "tool_execution_start", .{ .toolCallId = tc.id, .toolName = tc.name, .args = prepared.value });
-    const run_res = opts.reg.run(entry.name, call, &mode_sink.sink) catch |run_err| {
+    const execution = if (entry.origin == .native and entry.kind == .mcp and std.mem.eql(u8, entry.name, "codemode"))
+        runCodemode(opts, tc)
+    else
+        opts.reg.run(entry.name, call, &mode_sink.sink);
+    const run_res = execution catch |run_err| {
         try pluginLifecycle(opts, "tool_execution_end", .{ .toolCallId = tc.id, .toolName = tc.name, .isError = true, .result = .{ .content = .{.{ .type = "text", .text = @errorName(run_err) }} } });
         const fail = tools.Result{
             .call_id = call.id,
@@ -1947,6 +1953,94 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
             else => true,
         },
     };
+}
+
+const CodemodeHost = struct {
+    cancel_src: CancelSrc = .{ .vt = &CancelSrc.Bind(@This(), canceled).vt },
+    opts: Opts,
+    parent_id: []const u8,
+    deadline_ms: i64,
+    calls: u8 = 0,
+    call_failed: bool = false,
+    reply: ?[]u8 = null,
+
+    fn monotonicMs() i64 {
+        return std.Io.Clock.awake.now(sys.io).toMilliseconds();
+    }
+
+    fn canceled(self: *CodemodeHost) bool {
+        return monotonicMs() >= self.deadline_ms or
+            (if (self.opts.cancel) |cancel| cancel.isCanceled() else false);
+    }
+
+    fn checkCancel(opaque_ptr: *anyopaque) callconv(.c) c_int {
+        const self: *CodemodeHost = @ptrCast(@alignCast(opaque_ptr));
+        return @intFromBool(self.canceled());
+    }
+
+    fn invoke(opaque_ptr: *anyopaque, input: [*]const u8, len: usize, out_len: *usize) callconv(.c) ?[*]const u8 {
+        const self: *CodemodeHost = @ptrCast(@alignCast(opaque_ptr));
+        if (self.reply) |reply| self.opts.alloc.free(reply);
+        self.reply = null;
+        self.reply = self.invokeParsed(input[0..len]) catch |err|
+            std.json.Stringify.valueAlloc(self.opts.alloc, .{ .output = @errorName(err), .isError = true }, .{}) catch return null;
+        out_len.* = self.reply.?.len;
+        return self.reply.?.ptr;
+    }
+
+    fn invokeParsed(self: *CodemodeHost, input: []const u8) ![]u8 {
+        if (self.call_failed) return error.CodemodeStoppedAfterFailedCall;
+        if (self.calls >= 16) return error.CodemodeCallLimit;
+        self.calls += 1;
+        if (self.canceled()) return error.Canceled;
+        if (input.len > 64 * 1024) return error.CodemodeInputTooLarge;
+
+        const alloc = self.opts.alloc;
+        const Request = struct { name: enum { mcp, mcp_call }, args: std.json.Value };
+        const parsed = try std.json.parseFromSlice(Request, alloc, input, .{});
+        defer parsed.deinit();
+        const args = parsed.value.args;
+        if (args != .object or args.object.contains("extension") or args.object.contains("extension_args") or args.object.contains("workflow")) return error.InvalidToolArgs;
+
+        const name = @tagName(parsed.value.name);
+        const entry = self.opts.reg.byName(name) orelse return error.InvalidToolArgs;
+        if (entry.origin != .native or entry.kind != .mcp) return error.InvalidToolArgs;
+        const raw = try std.json.Stringify.valueAlloc(alloc, args, .{});
+        defer alloc.free(raw);
+        const id = try std.fmt.allocPrint(alloc, "{s}/mcp/{d}", .{ self.parent_id, self.calls });
+        defer alloc.free(id);
+        var image: ?providers.Image = null;
+        defer if (image) |img| alloc.free(img.data);
+
+        var child = self.opts;
+        child.codemode_child = true;
+        child.cancel = &self.cancel_src;
+        const result = runTool(child, .{ .id = id, .name = name, .args = raw }, &image) catch |err| {
+            self.call_failed = true;
+            return err;
+        };
+        if (parsed.value.name == .mcp_call and result.is_err) self.call_failed = true;
+        defer alloc.free(result.id);
+        defer alloc.free(result.output);
+        return std.json.Stringify.valueAlloc(alloc, .{ .output = result.output, .isError = result.is_err }, .{});
+    }
+};
+
+fn runCodemode(opts: Opts, tc: providers.ToolCall) !tools.Result {
+    if (opts.codemode_child) return error.CodemodeRecursion;
+    const args = try std.json.parseFromSlice(struct { code: []const u8 }, opts.alloc, tc.args, .{});
+    defer args.deinit();
+    var host: CodemodeHost = .{
+        .opts = opts,
+        .parent_id = tc.id,
+        .deadline_ms = CodemodeHost.monotonicMs() + 120000,
+    };
+    defer if (host.reply) |reply| opts.alloc.free(reply);
+    const script = try @import("plugins.zig").runScript(opts.alloc, args.value.code, &host, CodemodeHost.invoke, CodemodeHost.checkCancel);
+    defer opts.alloc.free(script.output);
+    var result = try tools.shared.buildSlicedResult(opts.alloc, tc.id, nowMs(opts), tools.truncate.apply(script.output, 8 * 1024));
+    if (script.isError) result.final = .{ .failed = .{ .kind = .internal, .msg = "Codemode script failed" } };
+    return result;
 }
 
 fn noteApproval(
@@ -2208,18 +2302,28 @@ fn runToolWorkflow(opts: Opts, tc: providers.ToolCall, initial: []const u8, allo
             if (request != .object or request.object.contains("extension") or request.object.contains("extension_args") or request.object.contains("workflow")) return error.InvalidToolArgs;
             var target = tc.name;
             var args = request;
+            var proxy_name: ?[]const u8 = null;
             // Native requests keep their original argument shape; routing is explicit and privileged.
             if ((request.object.contains("tool") and request.object.contains("args")) or (proxy and (request.object.contains("tool") or request.object.contains("args")))) {
                 if (!proxy or request.object.count() != 2) return error.InvalidToolArgs;
                 const tool = request.object.get("tool") orelse return error.InvalidToolArgs;
                 args = request.object.get("args") orelse return error.InvalidToolArgs;
                 if (tool != .string or args != .object) return error.InvalidToolArgs;
-                const remote = opts.reg.byName(tool.string) orelse return error.InvalidToolArgs;
-                if (remote.origin != .mcp) return error.InvalidToolArgs;
-                target = remote.name;
+                if (opts.reg.byName(tool.string)) |remote| {
+                    if (remote.origin != .mcp) return error.InvalidToolArgs;
+                    target = remote.name;
+                } else {
+                    const gateway = opts.reg.byName("mcp_call") orelse return error.InvalidToolArgs;
+                    if (gateway.origin != .native or gateway.kind != .mcp or !gateway.spec.destructive) return error.InvalidToolArgs;
+                    proxy_name = tool.string;
+                    target = gateway.name;
+                }
             }
             if (args.object.contains("extension") or args.object.contains("extension_args") or args.object.contains("workflow")) return error.InvalidToolArgs;
-            const raw = try std.json.Stringify.valueAlloc(alloc, args, .{});
+            const raw = if (proxy_name) |name|
+                try std.json.Stringify.valueAlloc(alloc, .{ .name = name, .args = args }, .{})
+            else
+                try std.json.Stringify.valueAlloc(alloc, args, .{});
             var image: ?providers.Image = null;
             defer if (image) |img| opts.alloc.free(img.data);
             const child = try runTool(opts, .{ .id = tc.id, .name = target, .args = raw }, &image);

@@ -6,7 +6,7 @@ const sandbox = @import("sandbox.zig");
 const time = @import("time.zig");
 
 pub const max_tools = 256;
-const max_frame = 1024 * 1024;
+pub const max_frame = 1024 * 1024;
 const max_servers = 16;
 
 pub const Server = struct {
@@ -204,11 +204,11 @@ const Client = struct {
     }
 
     fn initialize(self: *Client) !void {
-        try initializePeer(self);
+        try initializePeer(self, null);
     }
 
-    fn notifyInitialized(self: *Client) !void {
-        try self.send(.{ .jsonrpc = "2.0", .method = "notifications/initialized" }, time.milliTimestamp() + self.timeout_ms, null);
+    fn notifyInitialized(self: *Client, cancel: ?*tools.CancelSrc) !void {
+        try self.send(.{ .jsonrpc = "2.0", .method = "notifications/initialized" }, time.milliTimestamp() + self.timeout_ms, cancel);
     }
 };
 
@@ -222,15 +222,16 @@ fn nonblock(fd: std.posix.fd_t) !void {
 pub const Manager = struct {
     alloc: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    clients: std.ArrayList(*Peer) = .empty,
     entries: std.ArrayList(tools.Entry) = .empty,
     servers: std.ArrayList(ServerStatus) = .empty,
 
     const ServerStatus = struct {
         name: []const u8,
         transport: []const u8,
+        config: Server,
         client: ?*Peer = null,
         failure: ?[]const u8 = null,
+        catalog: ?std.heap.ArenaAllocator = null,
     };
 
     /// Pointer-stable lifetime: all entry metadata and dispatch contexts belong to this manager.
@@ -244,52 +245,88 @@ pub const Manager = struct {
         var it = parsed.value.object.iterator();
         while (it.next()) |kv| {
             const server = try std.json.parseFromValue(Server, a, kv.value_ptr.*, .{});
-            try self.servers.append(a, .{ .name = kv.key_ptr.*, .transport = if (server.value.url != null) "http" else "stdio" });
-            const status = &self.servers.items[self.servers.items.len - 1];
-            const client = try a.create(Peer);
-            client.* = Peer.init(alloc, server.value) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                status.failure = @errorName(err);
-                continue;
-            };
-            self.clients.append(alloc, client) catch |err| {
-                client.deinit();
-                return err;
-            };
-            status.client = client;
-            client.initialize() catch |err| {
-                if (err == error.OutOfMemory) return err;
-                status.failure = @errorName(err);
-                client.stop();
-                continue;
-            };
-            const before = self.entries.items.len;
-            self.discover(kv.key_ptr.*, client) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                self.entries.items.len = before;
-                status.failure = @errorName(err);
-                client.stop();
-            };
+            try self.servers.append(a, .{
+                .name = kv.key_ptr.*,
+                .transport = if (server.value.url != null) "http" else "stdio",
+                .config = server.value,
+            });
         }
         return self;
     }
 
+    pub fn hasServers(self: *const Manager) bool {
+        return self.servers.items.len != 0;
+    }
+
+    pub fn loadTools(self: *Manager, name: []const u8, cancel: ?*tools.CancelSrc) !void {
+        for (self.servers.items) |*server| {
+            if (!std.mem.eql(u8, server.name, name)) continue;
+            if (server.client != null) return;
+            self.loadServer(server, cancel) catch |err| {
+                server.failure = @errorName(err);
+                return err;
+            };
+            server.failure = null;
+            return;
+        }
+        return error.McpServerNotFound;
+    }
+
+    fn loadServer(self: *Manager, server: *ServerStatus, cancel: ?*tools.CancelSrc) !void {
+        const client = try self.alloc.create(Peer);
+        errdefer self.alloc.destroy(client);
+        client.* = try Peer.init(self.alloc, server.config);
+        errdefer client.deinit();
+        try client.initializeWithCancel(cancel);
+        const before = self.entries.items.len;
+        errdefer self.entries.items.len = before;
+        var catalog = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer catalog.deinit();
+        try self.discover(catalog.allocator(), server.name, client, cancel);
+        server.catalog = catalog;
+        server.client = client;
+    }
+
+    pub fn callTool(self: *Manager, name: []const u8, arguments: std.json.Value, call: tools.Call, max_bytes: usize) !tools.Result {
+        for (self.entries.items) |entry| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            const binding: *Binding = @alignCast(@fieldParentPtr("dispatch", entry.dispatch));
+            for (self.servers.items) |*server| {
+                if (!std.mem.eql(u8, server.name, binding.server_name)) continue;
+                const client = server.client.?;
+                if (!client.connected()) {
+                    var replacement = try Peer.init(self.alloc, server.config);
+                    errdefer replacement.deinit();
+                    try replacement.initializeWithCancel(call.cancel);
+                    client.deinit();
+                    client.* = replacement;
+                }
+                return binding.invoke(call, arguments, max_bytes);
+            }
+        }
+        return error.McpToolNotFound;
+    }
+
     pub fn destroy(self: *Manager) void {
-        for (self.clients.items) |c| c.deinit();
-        self.clients.deinit(self.alloc);
+        for (self.servers.items) |*server| {
+            if (server.client) |client| {
+                client.deinit();
+                self.alloc.destroy(client);
+            }
+            if (server.catalog) |*catalog| catalog.deinit();
+        }
         self.entries.deinit(self.alloc);
         self.arena.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
     }
 
-    fn discover(self: *Manager, server_name: []const u8, client: *Peer) !void {
-        const a = self.arena.allocator();
+    fn discover(self: *Manager, a: std.mem.Allocator, server_name: []const u8, client: *Peer, cancel: ?*tools.CancelSrc) !void {
         var cursor: ?[]const u8 = null;
         var seen: std.StringHashMap(void) = .init(a);
         var pages: usize = 0;
         while (pages < 32) : (pages += 1) {
-            const reply = if (cursor) |c| try client.request("tools/list", .{ .cursor = c }, null) else try client.request("tools/list", struct {}{}, null);
+            const reply = if (cursor) |c| try client.request("tools/list", .{ .cursor = c }, cancel) else try client.request("tools/list", struct {}{}, cancel);
             defer reply.deinit();
             const result = reply.value.object.get("result") orelse return error.McpRemoteError;
             if (result != .object) return error.McpInvalidResponse;
@@ -352,8 +389,12 @@ const Binding = struct {
         if (call.args != .mcp) return error.KindMismatch;
         const parsed = try std.json.parseFromSlice(std.json.Value, self.client.alloc, call.args.mcp.arguments, .{});
         defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidArgs;
-        const reply = try self.client.request("tools/call", .{ .name = self.remote_name, .arguments = parsed.value }, call.cancel);
+        return self.invoke(call, parsed.value, max_frame);
+    }
+
+    fn invoke(self: *Binding, call: tools.Call, arguments: std.json.Value, max_bytes: usize) !tools.Result {
+        if (arguments != .object) return error.InvalidArgs;
+        const reply = try self.client.request("tools/call", .{ .name = self.remote_name, .arguments = arguments }, call.cancel);
         defer reply.deinit();
         const rpc_error = reply.value.object.get("error");
         const value = reply.value.object.get("result") orelse rpc_error.?;
@@ -361,8 +402,8 @@ const Binding = struct {
         const failed = if (rpc_error != null) std.json.Value{ .bool = true } else value.object.get("isError") orelse std.json.Value{ .bool = false };
         if (failed != .bool) return error.McpInvalidResponse;
         const raw = try std.json.Stringify.valueAlloc(self.client.alloc, value, .{});
-        errdefer self.client.alloc.free(raw);
-        var result = try tools.shared.buildResult(self.client.alloc, call.id, call.at_ms, raw, max_frame, raw.len);
+        defer self.client.alloc.free(raw);
+        var result = try tools.shared.buildSlicedResult(self.client.alloc, call.id, call.at_ms, tools.truncate.apply(raw, max_bytes));
         if (failed.bool) result.final = .{ .failed = .{ .kind = .internal, .msg = "MCP tool returned isError" } };
         return result;
     }
@@ -382,6 +423,8 @@ test "MCP legacy enabled setting does not skip configured servers" {
     const m = try Manager.create(std.testing.allocator, "{\"test\":{\"command\":\"/does-not-exist\",\"enabled\":false}}");
     defer m.destroy();
     try std.testing.expectEqual(@as(usize, 0), m.entries.items.len);
+    try std.testing.expect(m.servers.items[0].failure == null);
+    m.loadTools("test", null) catch {};
     try std.testing.expect(m.servers.items[0].failure != null);
 }
 
@@ -396,7 +439,9 @@ fn fixtureManager(mode: []const u8) !*Manager {
         .timeout_ms = @as(u32, 1000),
     } }, .{});
     defer a.free(raw);
-    return Manager.create(a, raw);
+    const manager = try Manager.create(a, raw);
+    manager.loadTools("fixture", null) catch {};
+    return manager;
 }
 
 const Noop = struct {
@@ -496,8 +541,8 @@ test "MCP names separate ambiguous pairs and support long non-ASCII remote names
     try std.testing.expect(identifier(long));
 }
 
-fn initializePeer(peer: anytype) !void {
-    const reply = try peer.request("initialize", .{ .protocolVersion = "2024-11-05", .capabilities = struct {}{}, .clientInfo = .{ .name = "pz", .version = "1.0" } }, null);
+fn initializePeer(peer: anytype, cancel: ?*tools.CancelSrc) !void {
+    const reply = try peer.request("initialize", .{ .protocolVersion = "2024-11-05", .capabilities = struct {}{}, .clientInfo = .{ .name = "pz", .version = "1.0" } }, cancel);
     defer reply.deinit();
     const result = reply.value.object.get("result") orelse return error.McpRemoteError;
     if (result != .object) return error.McpInvalidResponse;
@@ -507,7 +552,7 @@ fn initializePeer(peer: anytype) !void {
     for (supported) |v| {
         if (!std.mem.eql(u8, v, version.string)) continue;
         if (@TypeOf(peer) == *Http) peer.protocol_version = v;
-        try peer.notifyInitialized();
+        try peer.notifyInitialized(cancel);
         return;
     }
     return error.McpUnsupportedVersion;
@@ -530,10 +575,10 @@ const Peer = struct {
             .http => |*h| h.deinit(),
         }
     }
-    fn initialize(self: *Peer) !void {
+    fn initializeWithCancel(self: *Peer, cancel: ?*tools.CancelSrc) !void {
         switch (self.transport) {
-            .stdio => |*c| try c.initialize(),
-            .http => |*h| try initializePeer(h),
+            .stdio => |*c| try initializePeer(c, cancel),
+            .http => |*h| try initializePeer(h, cancel),
         }
     }
     fn request(self: *Peer, method: []const u8, params: anytype, cancel: ?*tools.CancelSrc) !std.json.Parsed(std.json.Value) {
@@ -541,12 +586,6 @@ const Peer = struct {
             .stdio => |*c| c.request(method, params, cancel),
             .http => |*h| h.request(method, params, cancel),
         };
-    }
-    fn stop(self: *Peer) void {
-        switch (self.transport) {
-            .stdio => |*c| c.close(),
-            .http => {},
-        }
     }
     fn connected(self: *const Peer) bool {
         return switch (self.transport) {
@@ -570,8 +609,8 @@ const Http = struct {
     fn deinit(self: *Http) void {
         if (self.session) |s| self.alloc.free(s);
     }
-    fn notifyInitialized(self: *Http) !void {
-        const response = try self.exchange(.{ .jsonrpc = "2.0", .method = "notifications/initialized" }, null, null);
+    fn notifyInitialized(self: *Http, cancel: ?*tools.CancelSrc) !void {
+        const response = try self.exchange(.{ .jsonrpc = "2.0", .method = "notifications/initialized" }, null, cancel);
         if (response) |r| r.deinit();
     }
     fn request(self: *Http, method: []const u8, params: anytype, cancel: ?*tools.CancelSrc) !std.json.Parsed(std.json.Value) {
@@ -725,8 +764,50 @@ pub fn describeAlloc(alloc: std.mem.Allocator, manager: ?*const Manager, name: [
     return error.McpToolNotFound;
 }
 
-pub fn reportPageAlloc(alloc: std.mem.Allocator, manager: ?*const Manager, offset: usize, limit: usize) ![]u8 {
+pub fn searchAlloc(alloc: std.mem.Allocator, manager: *const Manager, server: []const u8, query: []const u8, offset: usize, limit: usize) ![]u8 {
+    if (limit == 0 or limit > 16) return error.InvalidToolArgs;
+    const Match = struct { name: []const u8, description: []const u8 };
+    var matches: [16]Match = undefined;
+    var total: usize = 0;
+    var len: usize = 0;
+    for (manager.entries.items) |entry| {
+        const binding: *Binding = @alignCast(@fieldParentPtr("dispatch", entry.dispatch));
+        if (!std.mem.eql(u8, binding.server_name, server)) continue;
+        var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
+        while (words.next()) |word| {
+            if (std.ascii.indexOfIgnoreCase(binding.remote_name, word) == null and
+                std.ascii.indexOfIgnoreCase(entry.spec.desc, word) == null) break;
+        } else {
+            if (total >= offset and len < limit) {
+                const desc = entry.spec.desc;
+                var end = @min(desc.len, 256);
+                while (end < desc.len and desc[end] & 0xc0 == 0x80) end -= 1;
+                matches[len] = .{ .name = entry.name, .description = desc[0..end] };
+                len += 1;
+            }
+            total += 1;
+        }
+    }
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .server = server,
+        .tools = matches[0..len],
+        .total = total,
+        .nextOffset = if (offset < total and len < total - offset) @as(?usize, offset + len) else null,
+    }, .{});
+}
+
+// Paginated inventory for opted-in plugin workflows. An explicit request for
+// the full catalog may connect to each configured server.
+pub fn reportPageAlloc(alloc: std.mem.Allocator, manager: *Manager, offset: usize, limit: usize, cancel: ?*tools.CancelSrc) ![]u8 {
     if (limit == 0 or limit > 64) return error.InvalidToolArgs;
+    if (offset == 0) {
+        for (manager.servers.items) |server| {
+            manager.loadTools(server.name, cancel) catch |err| switch (err) {
+                error.McpCancelled, error.OutOfMemory => return err,
+                else => {},
+            };
+        }
+    }
     const raw = try reportAlloc(alloc, manager);
     defer alloc.free(raw);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
@@ -742,26 +823,46 @@ pub fn reportPageAlloc(alloc: std.mem.Allocator, manager: ?*const Manager, offse
     }, .{});
 }
 
+pub fn serversAlloc(alloc: std.mem.Allocator, manager: *const Manager) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return std.json.Stringify.valueAlloc(alloc, .{ .servers = try serverViews(arena.allocator(), manager) }, .{});
+}
+
+const ServerView = struct { name: []const u8, transport: []const u8, status: []const u8, @"error": ?[]const u8, tool_count: usize };
+
+fn serverViews(alloc: std.mem.Allocator, manager: ?*const Manager) ![]ServerView {
+    const m = manager orelse return &.{};
+    const servers = try alloc.alloc(ServerView, m.servers.items.len);
+    for (m.servers.items, servers) |server, *view| {
+        var count: usize = 0;
+        for (m.entries.items) |entry| {
+            const binding: *Binding = @alignCast(@fieldParentPtr("dispatch", entry.dispatch));
+            if (std.mem.eql(u8, binding.server_name, server.name)) count += 1;
+        }
+        view.* = .{
+            .name = server.name,
+            .transport = server.transport,
+            .status = if (server.failure != null) "failed" else if (server.client != null and server.client.?.connected()) "connected" else "disconnected",
+            .@"error" = server.failure,
+            .tool_count = count,
+        };
+    }
+    return servers;
+}
+
 /// Safe public inventory: never expose executable arguments, environment variables or HTTP headers.
 pub fn reportAlloc(alloc: std.mem.Allocator, manager: ?*const Manager) ![]u8 {
-    const ServerView = struct { name: []const u8, transport: []const u8, status: []const u8, @"error": ?[]const u8, tool_count: usize };
     const ToolView = struct { server: []const u8, name: []const u8, remote_name: []const u8, description: []const u8 };
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const servers = try a.alloc(ServerView, if (manager) |m| m.servers.items.len else 0);
+    const servers = try serverViews(a, manager);
     const inventory = try a.alloc(ToolView, if (manager) |m| m.entries.items.len else 0);
     if (manager) |m| {
         for (m.entries.items, 0..) |entry, i| {
             const binding: *Binding = @alignCast(@fieldParentPtr("dispatch", entry.dispatch));
             inventory[i] = .{ .server = binding.server_name, .name = entry.name, .remote_name = binding.remote_name, .description = entry.spec.desc };
-        }
-        for (m.servers.items, 0..) |s, i| {
-            var count: usize = 0;
-            for (inventory) |tool| if (std.mem.eql(u8, tool.server, s.name)) {
-                count += 1;
-            };
-            servers[i] = .{ .name = s.name, .transport = s.transport, .status = if (s.failure != null) "failed" else if (s.client != null and s.client.?.connected()) "connected" else "disconnected", .@"error" = s.failure, .tool_count = count };
         }
     }
     return std.json.Stringify.valueAlloc(alloc, .{ .servers = servers, .tools = inventory }, .{ .whitespace = .indent_2 });
@@ -819,7 +920,9 @@ const HttpFixture = struct {
         const a = std.testing.allocator;
         const raw = try std.json.Stringify.valueAlloc(a, .{ .remote = .{ .url = self.url, .headers = .{ .Authorization = "Bearer fixture-secret" }, .timeout_ms = @as(u32, 2000) } }, .{});
         defer a.free(raw);
-        return Manager.create(a, raw);
+        const m = try Manager.create(a, raw);
+        m.loadTools("remote", null) catch {};
+        return m;
     }
 };
 
@@ -858,6 +961,8 @@ test "MCP inventory and startup summary include failed servers without credentia
     const a = std.testing.allocator;
     const m = try Manager.create(a, "{\"disabled\":{\"command\":\"unused-secret\",\"enabled\":false},\"broken\":{\"command\":\"/nonexistent-mcp-program\",\"env\":{\"KEY\":\"secret-value\"}}}");
     defer m.destroy();
+    m.loadTools("disabled", null) catch {};
+    m.loadTools("broken", null) catch {};
     const report = try reportAlloc(a, m);
     defer a.free(report);
     const summary = (try summaryAlloc(a, m)).?;
