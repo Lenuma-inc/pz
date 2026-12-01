@@ -310,9 +310,14 @@ pub const Transcript = struct {
         else
             @as(std.json.Value, .null);
         const raw = manager.renderTool(a, .{
-            .toolName = name, .toolCallId = id, .phase = phase, .input = input,
-            .output = preview(output), .isError = is_error,
-            .inputTruncated = args_truncated, .outputTruncated = output.len > 65536,
+            .toolName = name,
+            .toolCallId = id,
+            .phase = phase,
+            .input = input,
+            .output = preview(output),
+            .isError = is_error,
+            .inputTruncated = args_truncated,
+            .outputTruncated = output.len > 65536,
         }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PluginRenderer;
         const parsed = std.json.parseFromSlice(?PluginToolView, a, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PluginRenderer;
         const view = parsed.value orelse return null;
@@ -375,6 +380,34 @@ pub const Transcript = struct {
         self.blocks.items[idx].line_mode = .ellipsis;
     }
 
+    pub fn showAgentStatus(self: *Transcript, agent_id: []const u8, phase: AgentPhase, activity: ?[]const u8, elapsed_ms: i64, idle_ms: i64) AppendError!void {
+        const name = try std.fmt.allocPrint(self.alloc, "agent:{s}", .{agent_id});
+        defer self.alloc.free(name);
+        var idx = self.blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const block = &self.blocks.items[idx];
+            const label = block.text();
+            if (block.kind != .agent or label.len < 2 or !std.mem.startsWith(u8, label[2..], name)) continue;
+            const tail = label[2 + name.len ..];
+            if (tail.len != 0 and !std.mem.startsWith(u8, tail, " [")) continue;
+            break;
+        } else {
+            try self.agentBlock(agent_id, phase);
+            idx = self.blocks.items.len - 1;
+        }
+        try self.updateAgent(agent_id, phase);
+        const block = &self.blocks.items[idx];
+        if (phase != .running) {
+            block.buf.items.len = @min(block.buf.items.len, name.len + 2);
+        } else if (activity) |stage| {
+            const suffix = try std.fmt.allocPrint(self.alloc, " [{s}, {d}s elapsed, {d}s quiet]", .{ stage, @divTrunc(elapsed_ms, 1000), @divTrunc(idle_ms, 1000) });
+            defer self.alloc.free(suffix);
+            block.buf.items.len = @min(block.buf.items.len, name.len + 2);
+            try block.buf.appendSlice(self.alloc, suffix);
+        }
+    }
+
     /// Update the most recent agent block matching `agent_id` to a new phase.
     pub fn updateAgent(self: *Transcript, agent_id: []const u8, phase: AgentPhase) std.mem.Allocator.Error!void {
         const needle = try std.fmt.allocPrint(self.alloc, "agent:{s}", .{agent_id});
@@ -384,7 +417,10 @@ pub const Transcript = struct {
             i -= 1;
             var b = &self.blocks.items[i];
             if (b.kind != .agent) continue;
-            if (std.mem.indexOf(u8, b.text(), needle) == null) continue;
+            const label = b.text();
+            if (label.len < 2 or !std.mem.startsWith(u8, label[2..], needle)) continue;
+            const tail = label[2 + needle.len ..];
+            if (tail.len != 0 and !std.mem.startsWith(u8, tail, " [")) continue;
             b.agent_phase = phase;
             // Update display text prefix.
             const prefix = switch (phase) {
@@ -2811,7 +2847,6 @@ test "tool output expands and collapses without hiding blocks or losing ANSI sty
         try std.testing.expect(std.mem.indexOf(u8, block.text(), "first") == null);
     }
 }
-
 
 test "native plugin rows preserve styled spans and row boundaries" {
     var tr = Transcript.init(std.testing.allocator);

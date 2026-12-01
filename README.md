@@ -308,6 +308,14 @@ then independently review; SME and reviewer workers have read-only built-in
 tools and no MCP servers. Workers share the project checkout, so parallel code
 changes are not isolated.
 
+`agent` and `swarm wait` show the worker's last activity and elapsed time.
+Use `swarm list` to inspect background workers. `swarm recv` checks the
+inbox immediately unless you explicitly give it a timeout.
+Set `idle_timeout_ms` on `agent` or `swarm spawn` to stop a worker after
+that much provider silence. The default is 0 (off). Provider events reset
+the timer, and time spent running tools or waiting for mail is excluded.
+This setting is separate from the limit on how long the parent waits.
+
 ## Models and keyboard help
 
 The OpenAI picker and thinking controls use a generated catalog from Codex model

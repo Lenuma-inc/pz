@@ -196,6 +196,7 @@ pub const Call = struct {
     pub const AgentArgs = struct {
         agent_id: []const u8,
         prompt: []const u8,
+        idle_timeout_ms: u32 = 0,
     };
 
     pub const WebArgs = web.Request;
@@ -281,6 +282,17 @@ pub const Call = struct {
     };
 };
 
+pub const WorkerProgress = struct {
+    id: []const u8,
+    state: State,
+    activity: Activity,
+    elapsed_ms: i64,
+    idle_ms: i64,
+
+    pub const State = enum { running, done, failed, canceled };
+    pub const Activity = enum(u8) { starting, waiting_provider, responding, running_tool, waiting_mail };
+};
+
 pub const Output = struct {
     call_id: []const u8,
     seq: u32,
@@ -289,6 +301,7 @@ pub const Output = struct {
     chunk: []const u8,
     owned: bool = false,
     truncated: bool = false,
+    worker_progress: ?WorkerProgress = null,
 
     pub const Stream = enum {
         stdout,

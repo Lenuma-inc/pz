@@ -28,6 +28,9 @@ pub const Err = error{
 pub const AgentStatusEv = struct {
     agent_id: []const u8,
     phase: AgentPhase,
+    activity: ?tools.WorkerProgress.Activity = null,
+    elapsed_ms: i64 = 0,
+    idle_ms: i64 = 0,
 };
 
 pub const AgentPhase = enum {
@@ -2027,6 +2030,8 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
                     error.StaleAstPreview => "The structural edit changed. Preview again before applying.",
                     error.AstPreviewTooLarge => "Narrow the AST pattern to produce a reviewable preview.",
                     error.StaleAnchor => "The file no longer matches those line hashes. Read the range with hashline=true and use the new anchors.",
+                    error.ProviderIdleTimeout => "The worker was stopped because its provider produced no events within idle_timeout_ms.",
+                    error.Timeout => if (entry.kind == .swarm) "The swarm wait timed out. Check the worker with swarm list, then wait again or stop it." else if (entry.kind == .agent) "The foreground worker exceeded its wait deadline and cancellation was requested." else "",
                     error.NotFound => "A path or executable was not found. Check the path and runtime dependencies before retrying.",
                     error.PolicyMismatch => "The child agent policy handshake failed. Report the configuration failure; user network approval cannot override it.",
                     error.ApprovalRequired => "This action requires interactive approval, which is unavailable in this mode.",
@@ -2357,7 +2362,21 @@ const ToolModeSink = struct {
                     }
                 }
             },
-            .output => {},
+            .output => |output| if (output.worker_progress) |progress| {
+                try self.mode.push(.{ .agent_status = .{
+                    .agent_id = progress.id,
+                    .phase = switch (progress.state) {
+                        .running => .running,
+                        .done => .done,
+                        .failed => .err,
+                        .canceled => .canceled,
+                    },
+                    .activity = progress.activity,
+                    .elapsed_ms = progress.elapsed_ms,
+                    .idle_ms = progress.idle_ms,
+                } });
+                return;
+            },
         }
         try self.mode.push(.{ .tool = ev });
     }

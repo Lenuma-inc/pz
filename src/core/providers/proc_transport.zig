@@ -14,6 +14,7 @@ pub const Transport = struct {
     cmd: []u8,
     cwd: ?[]u8 = null,
     chunk_bytes: usize = 4096,
+    cancel: ?*providers.CancelPoll = null,
 
     pub const Init = struct {
         alloc: std.mem.Allocator,
@@ -44,7 +45,7 @@ pub const Transport = struct {
     }
 
     pub fn start(self: *Transport, req_wire: []const u8) !ProcChunk {
-        return try ProcChunk.init(self.alloc, self.io, self.cmd, self.cwd, self.chunk_bytes, req_wire);
+        return try ProcChunk.init(self.alloc, self.io, self.cmd, self.cwd, self.chunk_bytes, req_wire, self.cancel);
     }
 };
 
@@ -55,6 +56,8 @@ pub const ProcChunk = struct {
     stdout: std.Io.File,
     buf: []u8,
     done: bool = false,
+    stdout_open: bool = true,
+    cancel: ?*providers.CancelPoll = null,
 
     fn init(
         alloc: std.mem.Allocator,
@@ -63,6 +66,7 @@ pub const ProcChunk = struct {
         cwd: ?[]const u8,
         chunk_bytes: usize,
         req_wire: []const u8,
+        cancel: ?*providers.CancelPoll,
     ) !ProcChunk {
         const argv = [_][]const u8{
             "/bin/bash",
@@ -94,8 +98,14 @@ pub const ProcChunk = struct {
         var stdin = child.stdin orelse return error.Closed;
         child.stdin = null;
         defer stdin.close(io);
-        stdin.writeStreamingAll(io, req_wire) catch |write_err| {
-            return mapIoErr(write_err);
+        const Write = struct {
+            fn run(pipe: std.Io.File, active_io: std.Io, bytes: []const u8) !void {
+                try pipe.writeStreamingAll(active_io, bytes);
+            }
+        };
+        cancelableIo(io, cancel, Write.run, .{ stdin, io, req_wire }) catch |err| {
+            if (err == error.Canceled) return err;
+            return mapIoErr(err);
         };
 
         const stdout = child.stdout orelse return error.Closed;
@@ -112,21 +122,42 @@ pub const ProcChunk = struct {
             .child = child,
             .stdout = stdout,
             .buf = buf,
+            .cancel = cancel,
         };
     }
 
     pub fn next(self: *ProcChunk) anyerror!?[]const u8 {
         if (self.done) return null;
 
-        const n = self.stdout.readStreaming(self.io, &.{self.buf}) catch |read_err| switch (read_err) {
-            error.EndOfStream => 0,
-            else => return mapIoErr(read_err),
+        if (self.stdout_open) {
+            var n: usize = 0;
+            const Read = struct {
+                fn run(chunk: *ProcChunk, count: *usize) !void {
+                    count.* = chunk.stdout.readStreaming(chunk.io, &.{chunk.buf}) catch |err| switch (err) {
+                        error.EndOfStream => 0,
+                        else => return err,
+                    };
+                }
+            };
+            cancelableIo(self.io, self.cancel, Read.run, .{ self, &n }) catch |err| {
+                if (err == error.Canceled) return err;
+                return mapIoErr(err);
+            };
+            if (n != 0) return self.buf[0..n];
+
+            self.stdout.close(self.io);
+            self.stdout_open = false;
+        }
+        var term: std.process.Child.Term = undefined;
+        const Wait = struct {
+            fn run(chunk: *ProcChunk, status: *std.process.Child.Term) !void {
+                status.* = try chunk.child.wait(chunk.io);
+            }
         };
-        if (n != 0) return self.buf[0..n];
-
-        self.stdout.close(self.io);
-
-        const term = self.child.wait(self.io) catch |wait_err| return mapProcErr(wait_err);
+        cancelableIo(self.io, self.cancel, Wait.run, .{ self, &term }) catch |err| {
+            if (err == error.Canceled) return err;
+            return mapProcErr(err);
+        };
         self.done = true;
 
         switch (term) {
@@ -140,7 +171,7 @@ pub const ProcChunk = struct {
 
     pub fn deinit(self: *ProcChunk) void {
         if (!self.done) {
-            self.stdout.close(self.io);
+            if (self.stdout_open) self.stdout.close(self.io);
             killAndWait(self.io, &self.child) catch {}; // cleanup: propagation impossible from deinit
             self.done = true;
         }
@@ -148,6 +179,32 @@ pub const ProcChunk = struct {
         self.alloc.free(self.buf);
     }
 };
+
+fn cancelableIo(io: std.Io, cancel: ?*providers.CancelPoll, comptime operation: anytype, args: anytype) !void {
+    const flag = cancel orelse return @call(.auto, operation, args);
+    if (flag.isCanceled()) return error.Canceled;
+    const Task = struct {
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(task: *@This(), task_args: @TypeOf(args)) anyerror!void {
+            defer task.done.store(true, .release);
+            return @call(.auto, operation, task_args);
+        }
+    };
+    var task: Task = .{};
+    var future = try io.concurrent(Task.run, .{ &task, args });
+    while (!task.done.load(.acquire)) {
+        if (flag.isCanceled()) {
+            _ = future.cancel(io) catch {};
+            return error.Canceled;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch |err| {
+            _ = future.cancel(io) catch {};
+            return err;
+        };
+    }
+    return future.await(io);
+}
 
 fn killAndWait(io: std.Io, child: *std.process.Child) !void {
     const pid = child.id orelse return;
