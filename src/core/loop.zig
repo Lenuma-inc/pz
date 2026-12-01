@@ -1377,17 +1377,12 @@ fn buildReqTools(
         alloc.free(out);
     }
     const hide_mcp = if (extension_list) |parsed| mcpProxyEnabled(reg, parsed.value.array.items, null) else false;
+    const has_catalog = reg.byName("xdev") != null;
     for (reg.entries) |entry| {
         if (hide_mcp and entry.origin == .mcp) continue;
+        if (has_catalog and tools.isDeferred(entry)) continue;
         const slot = &out[built];
-        const schema = if (entry.spec.schema_json) |raw_schema|
-            try alloc.dupe(u8, raw_schema)
-        else
-            try buildSchema(alloc, entry.spec.params);
-        const extended_schema = if (extension_list) |parsed| blk: {
-            defer alloc.free(schema);
-            break :blk try toolExtensionSchema(alloc, schema, entry.name, parsed.value.array.items);
-        } else schema;
+        const extended_schema = try schemaForEntry(alloc, entry, if (extension_list) |parsed| parsed.value.array.items else &.{});
         slot.* = .{
             .name = entry.name,
             .desc = entry.spec.desc,
@@ -1396,6 +1391,16 @@ fn buildReqTools(
         built += 1;
     }
     return try alloc.realloc(out, built);
+}
+
+fn schemaForEntry(alloc: std.mem.Allocator, entry: tools.Entry, extensions: []const std.json.Value) ![]const u8 {
+    const schema = if (entry.spec.schema_json) |raw_schema|
+        try alloc.dupe(u8, raw_schema)
+    else
+        try buildSchema(alloc, entry.spec.params);
+    if (extensions.len == 0) return schema;
+    defer alloc.free(schema);
+    return toolExtensionSchema(alloc, schema, entry.name, extensions);
 }
 
 fn toolExtensionSchema(alloc: std.mem.Allocator, native_schema: []const u8, tool_name: []const u8, extensions: []const std.json.Value) ![]const u8 {
@@ -1831,6 +1836,17 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
         }
     }
 
+    if (entry.origin == .native and entry.kind == .mcp and std.mem.eql(u8, entry.name, "xdev")) {
+        return runXdev(opts, tc, parse_arena.allocator(), image_out) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            return .{
+                .id = try opts.alloc.dupe(u8, tc.id),
+                .output = try std.fmt.allocPrint(opts.alloc, "xdev: {s}", .{@errorName(err)}),
+                .is_err = true,
+            };
+        };
+    }
+
     noteApproval(opts, entry.kind, entry.spec.destructive, tc, parsed_args) catch |approval_err| switch (approval_err) {
         error.ApprovalRequired, error.ApprovalDenied => {
             const summary = try approvalSummaryAlloc(opts.alloc, entry.kind, parsed_args);
@@ -1917,6 +1933,7 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
                 try std.fmt.allocPrint(opts.alloc, "tool-failed:{s}. {s}", .{ @errorName(run_err), switch (run_err) {
                     error.CommandParseFailed => "The protected-path checker could not parse this shell command. Execution was blocked even if sandbox approval was granted. Simplify the command; requesting sandbox approval again will not fix this parse failure.",
                     error.ProtectedPathDenied => "Bash cannot access protected agent configuration paths, even with sandbox escalation. This restriction applies to shell access, not to the approved file-editing workflow. For requested config changes, use read to inspect the exact file, then edit, write, or patch; the harness requests config approval before modification. Do not use bash escalation or ask as a substitute for config approval. If the user denies config approval, request it again through the same file-editing workflow only if the user explicitly asks you to retry the request in a later message.",
+                    error.StaleAnchor => "The file no longer matches those line hashes. Read the range with hashline=true and use the new anchors.",
                     error.NotFound => "A path or executable was not found. Check the path and runtime dependencies before retrying.",
                     error.PolicyMismatch => "The child agent policy handshake failed. Report the configuration failure; user network approval cannot override it.",
                     error.ApprovalRequired => "This action requires interactive approval, which is unavailable in this mode.",
@@ -1953,6 +1970,77 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
             else => true,
         },
     };
+}
+
+fn runXdev(opts: Opts, tc: providers.ToolCall, scratch: std.mem.Allocator, image_out: *?providers.Image) anyerror!providers.ToolResult {
+    const Request = struct {
+        op: enum { list, describe, call },
+        query: []const u8 = "",
+        offset: usize = 0,
+        name: ?[]const u8 = null,
+        args: ?std.json.Value = null,
+    };
+    const parsed = try std.json.parseFromSlice(Request, scratch, tc.args, .{});
+    const req = parsed.value;
+    const output = switch (req.op) {
+        .list => blk: {
+            if (req.name != null or req.args != null or req.query.len > 256) return error.InvalidToolArgs;
+            var found: [12]struct { name: []const u8, description: []const u8 } = undefined;
+            var total: usize = 0;
+            var count: usize = 0;
+            for (opts.reg.entries) |entry| {
+                if (!tools.isDeferred(entry)) continue;
+                var words = std.mem.tokenizeAny(u8, req.query, " \t\r\n");
+                while (words.next()) |word| {
+                    if (std.ascii.indexOfIgnoreCase(entry.name, word) == null and std.ascii.indexOfIgnoreCase(entry.spec.desc, word) == null) break;
+                } else {
+                    if (total >= req.offset and count < found.len) {
+                        const desc = entry.spec.desc;
+                        var end = @min(desc.len, 256);
+                        while (end < desc.len and desc[end] & 0xc0 == 0x80) end -= 1;
+                        found[count] = .{ .name = entry.name, .description = desc[0..end] };
+                        count += 1;
+                    }
+                    total += 1;
+                }
+            }
+            break :blk try std.json.Stringify.valueAlloc(scratch, .{
+                .tools = found[0..count],
+                .nextOffset = if (req.offset < total and count < total - req.offset) @as(?usize, req.offset + count) else null,
+            }, .{});
+        },
+        .describe, .call => blk: {
+            if (req.query.len != 0 or req.offset != 0) return error.InvalidToolArgs;
+            const name = req.name orelse return error.InvalidToolArgs;
+            const entry = opts.reg.byName(name) orelse return error.ToolNotFound;
+            if (!tools.isDeferred(entry.*)) return error.ToolNotFound;
+            if (req.op == .call) {
+                const args = req.args orelse return error.InvalidToolArgs;
+                if (args != .object) return error.InvalidToolArgs;
+                const raw = try std.json.Stringify.valueAlloc(scratch, args, .{});
+                return runTool(opts, .{ .id = tc.id, .name = entry.name, .args = raw }, image_out);
+            }
+            if (req.args != null) return error.InvalidToolArgs;
+            const extension_json = try opts.reg.event(scratch, "__tool_extensions", "{}");
+            const extensions = if (extension_json) |raw| ext: {
+                const metadata = try std.json.parseFromSlice(std.json.Value, scratch, raw, .{});
+                if (metadata.value != .array) return error.InvalidToolExtensions;
+                break :ext metadata.value.array.items;
+            } else &.{};
+            const schema_json = try schemaForEntry(scratch, entry.*, extensions);
+            const parsed_schema = try std.json.parseFromSlice(std.json.Value, scratch, schema_json, .{});
+            break :blk try std.json.Stringify.valueAlloc(scratch, .{
+                .name = name,
+                .description = entry.spec.desc,
+                .guidance = tools.builtin.toolGuide(name),
+                .schema = parsed_schema.value,
+            }, .{});
+        },
+    };
+    if (output.len > 16 * 1024) return error.ToolDescriptionTooLarge;
+    const id = try opts.alloc.dupe(u8, tc.id);
+    errdefer opts.alloc.free(id);
+    return .{ .id = id, .output = try opts.alloc.dupe(u8, output), .is_err = false };
 }
 
 const CodemodeHost = struct {

@@ -82,6 +82,35 @@ pub const Handler = struct {
         }
         selected.chunk = self.alloc.realloc(selected.chunk, keep) catch return error.OutOfMemory;
 
+        if (args.hashline) {
+            var rendered = Acc.init(self.alloc, self.max_bytes);
+            defer rendered.deinit();
+            var pos: usize = 0;
+            var line_no = from_line;
+            while (pos < selected.chunk.len) {
+                const end = shared.lineEnd(selected.chunk, pos);
+                const line = selected.chunk[pos..end];
+                // An incomplete line cannot be used as an edit anchor.
+                if (end == selected.chunk.len and selected.full_bytes > end and line[line.len - 1] != '\n') break;
+                const hash = shared.lineHash(line);
+                var prefix: [32]u8 = undefined;
+                const tag = std.fmt.bufPrint(&prefix, "{d}:{s}|", .{ line_no, hash }) catch unreachable;
+                if (tag.len + line.len > self.max_bytes - rendered.full_bytes) break;
+                try rendered.append(tag);
+                try rendered.append(line);
+                pos = end;
+                line_no = shared.satAdd(u32, line_no, 1);
+            }
+            const omitted = selected.full_bytes - pos;
+            const raw = try rendered.takeOwned();
+            const result = shared.buildResult(self.alloc, call.id, self.now_ms, raw, self.max_bytes, if (omitted == 0) raw.len else self.max_bytes + omitted) catch |err| {
+                self.alloc.free(raw);
+                return err;
+            };
+            self.alloc.free(selected.chunk);
+            return result;
+        }
+
         return shared.buildResult(self.alloc, call.id, self.now_ms, selected.chunk, self.max_bytes, selected.full_bytes) catch return error.OutOfMemory;
     }
 

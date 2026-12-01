@@ -5,7 +5,28 @@ const tools = @import("../tools.zig");
 pub const max_file_bytes: usize = 16 * 1024 * 1024;
 pub const max_diff_bytes: usize = 4 * 1024;
 
+pub fn lineHash(line: []const u8) [12]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(line, &digest, .{});
+    return std.fmt.bytesToHex(digest[0..6].*, .lower);
+}
+
+pub fn lineEnd(text: []const u8, start: usize) usize {
+    const newline = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse return text.len;
+    return newline + 1;
+}
+
 pub fn formatDiffAlloc(alloc: std.mem.Allocator, path: []const u8, full: []const u8, old: []const u8, new: []const u8) ![]u8 {
+    const line = if (old.len == 0)
+        std.mem.count(u8, full, "\n") + 1
+    else if (std.mem.indexOf(u8, full, old)) |pos|
+        std.mem.count(u8, full[0..pos], "\n") + 1
+    else
+        1;
+    return formatDiffAtAlloc(alloc, path, line, old, new);
+}
+
+pub fn formatDiffAtAlloc(alloc: std.mem.Allocator, path: []const u8, line: usize, old: []const u8, new: []const u8) ![]u8 {
     // Whole-file replacements should report only the lines that changed.
     var prefix: usize = 0;
     var common: usize = 0;
@@ -21,12 +42,6 @@ pub fn formatDiffAlloc(alloc: std.mem.Allocator, path: []const u8, full: []const
     const after = new[prefix .. new.len - suffix];
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
-    const line = if (old.len == 0)
-        std.mem.count(u8, full, "\n") + 1
-    else if (std.mem.indexOf(u8, full, old)) |pos|
-        std.mem.count(u8, full[0..pos], "\n") + 1
-    else
-        1;
     const start_line = line + std.mem.count(u8, old[0..prefix], "\n");
     const old_lines = lineCount(before);
     const new_lines = lineCount(after);

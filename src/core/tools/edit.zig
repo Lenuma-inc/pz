@@ -10,6 +10,7 @@ const noop = @import("../../test/noop_sink.zig");
 pub const Err = error{
     KindMismatch,
     InvalidArgs,
+    StaleAnchor,
     NotFound,
     Denied,
     TooLarge,
@@ -42,31 +43,36 @@ pub const Handler = struct {
 
         const args = call.args.edit;
         if (args.path.len == 0) return error.InvalidArgs;
-        if (args.old.len == 0) return error.InvalidArgs;
+        if ((args.old == null) == (args.anchors == null)) return error.InvalidArgs;
+        if (args.old) |old| if (old.len == 0) return error.InvalidArgs;
+        if (args.anchors != null and args.all) return error.InvalidArgs;
 
-        var src = path_guard.openFile(args.path, .{ .mode = .read_only }) catch |read_err| {
-            return shared.mapFsErr(read_err);
+        // Open once so validation and writing target the same inode.
+        var file = path_guard.openFileApproved(args.path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }, call.config_approved) catch |err| {
+            return shared.mapFsErr(err);
         };
-        defer src.close(sys.io);
-        const full = try readAllAlloc(src, self.alloc, shared.max_file_bytes);
+        defer file.close(sys.io);
+        const full = try readAllAlloc(file, self.alloc, shared.max_file_bytes);
         defer self.alloc.free(full);
 
-        const updated = if (args.all)
-            try replaceAllAlloc(self.alloc, full, args.old, args.new)
+        const range = if (args.anchors) |anchors| try anchoredRange(full, anchors) else null;
+        const old = if (range) |r| full[r.start..r.end] else args.old.?;
+        const updated = if (range) |r|
+            try std.mem.concat(self.alloc, u8, &.{ full[0..r.start], args.new, full[r.end..] })
+        else if (args.all)
+            try replaceAllAlloc(self.alloc, full, old, args.new)
         else
-            try replaceFirstAlloc(self.alloc, full, args.old, args.new);
+            try replaceFirstAlloc(self.alloc, full, old, args.new);
         defer self.alloc.free(updated);
         if (updated.len > shared.max_file_bytes) return error.TooLarge;
 
-        const diff = try shared.formatDiffAlloc(self.alloc, args.path, full, args.old, args.new);
+        const diff = if (range) |r|
+            try shared.formatDiffAtAlloc(self.alloc, args.path, r.line, old, args.new)
+        else
+            try shared.formatDiffAlloc(self.alloc, args.path, full, old, args.new);
         defer self.alloc.free(diff);
         const result = try shared.buildSlicedResult(self.alloc, call.id, self.now_ms, tools.truncate.apply(diff, @min(self.max_bytes, shared.max_diff_bytes)));
         errdefer shared.deinitResult(self.alloc, result);
-
-        var file = path_guard.openFileApproved(args.path, .{ .mode = .write_only }, call.config_approved) catch |open_err| {
-            return shared.mapFsErr(open_err);
-        };
-        defer file.close(sys.io);
 
         try truncateFile(file);
         try seekStart(file);
@@ -76,6 +82,33 @@ pub const Handler = struct {
         return result;
     }
 };
+
+const AnchoredRange = struct { start: usize, end: usize, line: usize };
+
+fn anchoredRange(full: []const u8, anchors: []const u8) Err!AnchoredRange {
+    var tokens = std.mem.tokenizeAny(u8, anchors, " \t\r\n");
+    var pos: usize = 0;
+    var line: usize = 1;
+    var range: ?AnchoredRange = null;
+    while (tokens.next()) |token| {
+        const colon = std.mem.indexOfScalar(u8, token, ':') orelse return error.InvalidArgs;
+        const wanted = std.fmt.parseInt(u32, token[0..colon], 10) catch return error.InvalidArgs;
+        const hash = token[colon + 1 ..];
+        if (wanted == 0 or hash.len != 12) return error.InvalidArgs;
+        if (range == null) {
+            while (line < wanted and pos < full.len) : (line += 1) pos = shared.lineEnd(full, pos);
+            range = .{ .start = pos, .end = pos, .line = wanted };
+        }
+        if (wanted != line or pos == full.len) return error.StaleAnchor;
+        const end = shared.lineEnd(full, pos);
+        const actual = shared.lineHash(full[pos..end]);
+        if (!std.mem.eql(u8, &actual, hash)) return error.StaleAnchor;
+        range.?.end = end;
+        pos = end;
+        line += 1;
+    }
+    return range orelse error.InvalidArgs;
+}
 
 fn readAllAlloc(file: std.Io.File, alloc: std.mem.Allocator, max_bytes: usize) Err![]u8 {
     var file_buf: [4096]u8 = undefined;

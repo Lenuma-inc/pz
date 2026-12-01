@@ -33,7 +33,7 @@ even with debug info retained.
 - **Image rendering** — Kitty graphics protocol support in terminal
 - **Slash commands** — `/model`, `/fork`, `/export`, `/compact`, `/share`, `/tree`, and more
 - **Autocomplete dropdown** — fuzzy-filtered command and file path completion
-- **20 built-in tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `ask`, `web`, `skill`, `agent`, `patch`, `todo`, `github`, `swarm`, `ffmpeg`, `lsp`, `mcp`, `mcp_call`, `codemode`
+- **21 built-in tools** — `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `ask`, `web`, `skill`, `agent`, `patch`, `todo`, `github`, `swarm`, `ffmpeg`, `lsp`, `mcp`, `mcp_call`, `codemode`, `xdev`
 - **Skills** — discoverable `/skillname` slash commands with frontmatter, registry, and policy gating
 - **Session management** — persist, resume, fork, name, export, share as gist
 - **OpenAI OAuth + API key auth** — automatic token refresh for Codex/OpenAI authentication
@@ -401,6 +401,20 @@ Both modes retain egress checks, response redaction, `json_path` and pagination.
 Responses, including RPC error envelopes, are returned as received; no batch
 calls, notifications, or automatic retries are performed. RPC cannot be combined
 with `query`, `openapi`, `operation_id`, or an explicit `body`.
+
+
+### On-demand tools and anchored edits
+
+`xdev` lists and searches optional tools with `op: "list"`, returns one
+schema with `op: "describe"`, and invokes a tool with `op: "call"`. The
+catalog keeps optional GitHub, FFmpeg, LSP, and plugin schemas out of routine
+model requests. Actual calls still use the target tool's approval path.
+
+Pass `hashline: true` to `read` to get line anchors. Copy the space-separated
+`line:hash` anchors for every consecutive line into `edit.anchors`, and place
+the full replacement lines, including needed newlines, in `edit.new`. If any
+anchor is stale, re-read the range and retry with fresh anchors. Substring
+edits still accept `old` and `new`.
 
 
 ## JavaScript plugins

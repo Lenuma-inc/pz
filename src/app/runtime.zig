@@ -428,7 +428,7 @@ const PolicyToolDispatch = struct {
 };
 
 const PolicyToolRegistry = struct {
-    const max_tools = 20 + @import("../core/plugins.zig").max_tools;
+    const max_tools = 21 + @import("../core/plugins.zig").max_tools;
     ctxs: [max_tools]PolicyToolDispatch = undefined,
     entries: [max_tools]core.tools.Entry = undefined,
     reg: core.tools.Registry = undefined,

@@ -95,6 +95,14 @@ pub const CancelSrc = struct {
     }
 };
 
+/// Keep the common tools visible and defer detailed schemas for optional tools.
+pub fn isDeferred(entry: Entry) bool {
+    return entry.origin == .plugin or (entry.origin == .native and switch (entry.kind) {
+        .github, .ffmpeg, .lsp => true,
+        else => false,
+    });
+}
+
 pub const Call = struct {
     codemode_child: bool = false,
     config_approved: bool = false,
@@ -137,6 +145,7 @@ pub const Call = struct {
         path: []const u8,
         from_line: ?u32 = null,
         to_line: ?u32 = null,
+        hashline: bool = false,
     };
 
     pub const WriteArgs = struct {
@@ -155,7 +164,8 @@ pub const Call = struct {
 
     pub const EditArgs = struct {
         path: []const u8,
-        old: []const u8,
+        old: ?[]const u8 = null,
+        anchors: ?[]const u8 = null,
         new: []const u8,
         all: bool = false,
     };
