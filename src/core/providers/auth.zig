@@ -29,6 +29,11 @@ pub const OAuth = struct {
     access: []const u8,
     refresh: []const u8,
     expires: i64, // ms since epoch
+    // Sign in with ChatGPT registration metadata. Empty for non-OpenAI OAuth.
+    client_id: []const u8 = "",
+    id_token: []const u8 = "",
+    subject: []const u8 = "",
+    scopes: []const u8 = "",
 };
 
 pub const Result = struct {
@@ -45,6 +50,10 @@ pub const AuthEntry = struct {
     access: ?[]const u8 = null,
     refresh: ?[]const u8 = null,
     expires: ?i64 = null,
+    client_id: ?[]const u8 = null,
+    id_token: ?[]const u8 = null,
+    subject: ?[]const u8 = null,
+    scopes: ?[]const u8 = null,
     key: ?[]const u8 = null,
 };
 
@@ -62,7 +71,7 @@ pub const Hooks = struct {
     ca_file: ?[]const u8 = null,
     lock: policy.Lock = .{},
     get_home: *const fn (std.mem.Allocator, []const u8) anyerror![]u8 = defaultGetHome,
-    exchange_code: *const fn (std.mem.Allocator, *const OAuthSpec, []const u8, []const u8, []const u8, []const u8, Self) anyerror!OAuth = oauth_flow.exchangeAuthorizationCode,
+    exchange_code: *const fn (std.mem.Allocator, *const OAuthSpec, []const u8, []const u8, []const u8, []const u8, []const u8, []const u8, Self) anyerror!OAuth = oauth_flow.exchangeAuthorizationCode,
     refresh_fetch: *const fn (std.mem.Allocator, Provider, OAuth, Self) anyerror!OAuth = oauth_flow.fetchRefreshedOAuthForProvider,
     audit_emitter: ?*audit.Emitter = null,
     now_ms: *const fn () i64 = core_time.milliTimestamp,
@@ -109,17 +118,23 @@ pub const OAuthSpec = struct {
     token_body: OAuthTokenBody,
     token_accept: ?[]const u8 = null,
     extra_authorize: []const OAuthParam = &.{},
+    resource: ?[]const u8 = null,
+    dynamic_client: bool = false,
 };
 
 pub const OAuthStart = struct {
     url: []u8,
     state: []u8,
     verifier: []u8,
+    nonce: []u8 = "",
+    client_id: []const u8 = "",
 
     pub fn deinit(self: *OAuthStart, alloc: std.mem.Allocator) void {
         alloc.free(self.url);
         alloc.free(self.state);
         alloc.free(self.verifier);
+        if (self.nonce.len > 0) alloc.free(self.nonce);
+        if (self.client_id.len > 0) alloc.free(@constCast(self.client_id));
         self.* = undefined;
     }
 };
@@ -128,11 +143,13 @@ pub const OAuthCodeInput = struct {
     code: []u8,
     state: ?[]u8 = null,
     redirect_uri: ?[]u8 = null,
+    client_id: ?[]u8 = null,
 
     pub fn deinit(self: *OAuthCodeInput, alloc: std.mem.Allocator) void {
         alloc.free(self.code);
         if (self.state) |s| alloc.free(s);
         if (self.redirect_uri) |u| alloc.free(u);
+        if (self.client_id) |v| alloc.free(v);
         self.* = undefined;
     }
 };
@@ -140,6 +157,7 @@ pub const OAuthCodeInput = struct {
 pub const AuthFile = struct {
     openrouter: ?AuthEntry = null,
     openai: ?AuthEntry = null,
+    ext_agent_host_id: ?[]const u8 = null,
 };
 
 pub const OAuthLoginInfo = struct {
@@ -160,6 +178,8 @@ pub const saveApiKeyWithHooks = auth_load.saveApiKeyWithHooks;
 pub const listLoggedIn = auth_load.listLoggedIn;
 pub const logout = auth_load.logout;
 pub const logoutWithHooks = auth_load.logoutWithHooks;
+pub const getOrCreateChatGPTHostId = auth_load.getOrCreateChatGPTHostId;
+pub const getOpenAIClientId = auth_load.getOpenAIClientId;
 
 // ── Re-exports: oauth_flow ─────────────────────────────────────────────
 

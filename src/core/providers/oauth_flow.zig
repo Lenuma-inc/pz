@@ -26,33 +26,37 @@ const emitAuthAudit = auth_load.emitAuthAudit;
 const resolveHome = auth_load.resolveHome;
 const saveOAuthForProviderWithHooks = auth_load.saveOAuthForProviderWithHooks;
 
+fn deinitOAuth(alloc: std.mem.Allocator, oauth: OAuth) void {
+    alloc.free(oauth.access);
+    alloc.free(oauth.refresh);
+    if (oauth.client_id.len > 0) alloc.free(@constCast(oauth.client_id));
+    if (oauth.id_token.len > 0) alloc.free(@constCast(oauth.id_token));
+    if (oauth.subject.len > 0) alloc.free(@constCast(oauth.subject));
+    if (oauth.scopes.len > 0) alloc.free(@constCast(oauth.scopes));
+}
+
 fn hasEnvVar(name: [*:0]const u8) bool {
     return std.c.getenv(name) != null;
 }
 
 // ── Spec constants ─────────────────────────────────────────────────────
 
-const openai_oauth_extra_authorize = [_]OAuthParam{
-    .{ .key = "id_token_add_organizations", .value = "true" },
-    .{ .key = "codex_cli_simplified_flow", .value = "true" },
-    .{ .key = "originator", .value = "pz" },
-};
-
 pub const openai_spec = OAuthSpec{
     .provider = .openai,
-    .client_id = "app_EMoamEEZ73f0CkXaXp7hrann",
-    .authorize_url = "https://auth.openai.com/oauth/authorize",
+    .client_id = "dynamic_agent_client",
+    .authorize_url = "https://auth.openai.com/api/accounts/authorize",
     .token_host = "auth.openai.com",
-    .token_path = "/oauth/token",
+    .token_path = "/api/accounts/oauth/token",
     .default_redirect_uri = "http://127.0.0.1:1455/auth/callback",
-    .scopes = "openid profile email offline_access",
+    .scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
     .local_callback_path = "/auth/callback",
     .local_redirect_host = "127.0.0.1",
     .start_action = "start openai oauth",
     .complete_action = "complete openai oauth",
     .api_key_prefix = "sk-",
     .token_body = .form_no_state,
-    .extra_authorize = openai_oauth_extra_authorize[0..],
+    .resource = "https://api.openai.com/v1",
+    .dynamic_client = true,
 };
 
 pub const openrouter_spec = OAuthSpec{
@@ -126,6 +130,18 @@ fn beginOAuthWithSpec(
 
     const state = if (spec.provider == .openrouter) try alloc.dupe(u8, try openrouterCallbackToken(oauth_redirect_uri)) else try csrfToken(alloc);
     errdefer alloc.free(state);
+    const nonce: []u8 = if (spec.provider == .openai) try csrfToken(alloc) else @constCast("");
+    errdefer if (spec.provider == .openai) alloc.free(nonce);
+    const client_id = if (spec.provider != .openai) "" else if (builtin.is_test)
+        try alloc.dupe(u8, spec.client_id)
+    else
+        (try auth_load.getOpenAIClientId(alloc, .{})) orelse try alloc.dupe(u8, "dynamic_agent_client");
+    errdefer if (spec.provider == .openai) alloc.free(@constCast(client_id));
+    const host_id = if (spec.provider != .openai) "" else if (builtin.is_test)
+        "urn:uuid:4bb1e6f4-2c94-47cb-a9d0-0aa9e9bbf77c"
+    else
+        try auth_load.getOrCreateChatGPTHostId(alloc, .{});
+    defer if (spec.provider == .openai and !builtin.is_test) alloc.free(@constCast(host_id));
 
     const challenge = try pkceChallenge(alloc, verifier);
     defer alloc.free(challenge);
@@ -139,10 +155,16 @@ fn beginOAuthWithSpec(
     if (spec.provider == .openrouter) {
         try appendQueryParam(alloc, &query, "callback_url", oauth_redirect_uri);
     } else {
-        try appendQueryParam(alloc, &query, "client_id", spec.client_id);
+        try appendQueryParam(alloc, &query, "client_id", client_id);
+        if (std.mem.eql(u8, client_id, "dynamic_agent_client")) try appendQueryParam(alloc, &query, "agent_name_hint", "pz");
         try appendQueryParam(alloc, &query, "response_type", "code");
         try appendQueryParam(alloc, &query, "redirect_uri", oauth_redirect_uri);
         try appendQueryParam(alloc, &query, "scope", spec.scopes);
+        if (spec.resource) |resource| try appendQueryParam(alloc, &query, "resource", resource);
+        if (spec.provider == .openai) {
+            try appendQueryParam(alloc, &query, "nonce", nonce);
+            try appendQueryParam(alloc, &query, "ext_agent_host_id", host_id);
+        }
     }
     try appendQueryParam(alloc, &query, "code_challenge", challenge);
     try appendQueryParam(alloc, &query, "code_challenge_method", "S256");
@@ -155,19 +177,24 @@ fn beginOAuthWithSpec(
         .url = url,
         .state = state,
         .verifier = verifier,
+        .nonce = nonce,
+        .client_id = client_id,
     };
 }
 
 // ── Complete OAuth ─────────────────────────────────────────────────────
 
-pub fn completeOAuth(alloc: std.mem.Allocator, provider: Provider, input: []const u8, verifier: []const u8) !void {
-    return completeOAuthWithHooks(alloc, provider, input, verifier, .{});
+pub fn completeOAuth(alloc: std.mem.Allocator, provider: Provider, input: []const u8, verifier: []const u8, nonce: []const u8, expected_client_id: []const u8) !void {
+    return completeOAuthWithHooks(alloc, provider, input, verifier, nonce, expected_client_id, .{});
 }
 
-pub fn completeOAuthWithHooks(alloc: std.mem.Allocator, provider: Provider, input: []const u8, verifier: []const u8, hooks: Hooks) !void {
+pub fn completeOAuthWithHooks(alloc: std.mem.Allocator, provider: Provider, input: []const u8, verifier: []const u8, nonce: []const u8, expected_client_id: []const u8, hooks: Hooks) !void {
     const spec = oauthSpec(provider) orelse return error.UnsupportedOAuthProvider;
     if (verifier.len == 0) return error.MissingOAuthVerifier;
-    try emitAuthAudit(alloc, hooks, 1, provider, "login", "oauth", .ok, .info, .{ .text = "oauth login start", .vis = .@"pub" });
+    emitAuthAudit(alloc, hooks, 1, provider, "login", "oauth", .ok, .info, .{ .text = "oauth login start", .vis = .@"pub" }) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth start audit failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
 
     var parsed = try parseOAuthInputWithState(alloc, input, provider != .openrouter);
     defer parsed.deinit(alloc);
@@ -177,15 +204,20 @@ pub fn completeOAuthWithHooks(alloc: std.mem.Allocator, provider: Provider, inpu
     const oauth_redirect_uri = parsed.redirect_uri orelse spec.default_redirect_uri;
 
     // Verifier must be the separately-stored PKCE verifier, never derived from state.
-    const oauth = hooks.exchange_code(alloc, spec, parsed.code, state, oauth_redirect_uri, verifier, hooks) catch |err| {
+    const client_id = parsed.client_id orelse if (provider == .openai and expected_client_id.len > 0 and !std.mem.eql(u8, expected_client_id, "dynamic_agent_client")) expected_client_id else if (provider == .openai) return error.MissingOAuthClientId else spec.client_id;
+    if (provider == .openai and expected_client_id.len > 0 and !std.mem.eql(u8, expected_client_id, "dynamic_agent_client") and !std.mem.eql(u8, client_id, expected_client_id)) return error.OAuthClientIdMismatch;
+    var oauth = hooks.exchange_code(alloc, spec, parsed.code, state, oauth_redirect_uri, verifier, client_id, nonce, hooks) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth token exchange failed: {s}\n", .{@errorName(err)});
         try emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .fail, .err, .{ .text = @errorName(err), .vis = .mask });
         return err;
     };
-    defer {
-        alloc.free(oauth.access);
-        alloc.free(oauth.refresh);
-    }
+    oauth.client_id = alloc.dupe(u8, client_id) catch |err| {
+        deinitOAuth(alloc, oauth);
+        return err;
+    };
+    defer deinitOAuth(alloc, oauth);
     persistLogin(alloc, provider, oauth, hooks) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth credential persistence failed: {s}\n", .{@errorName(err)});
         try emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .fail, .err, .{ .text = @errorName(err), .vis = .mask });
         return err;
     };
@@ -199,8 +231,10 @@ pub fn completeOAuthFromLocalCallback(
     oauth_redirect_uri: []const u8,
     expected_state: []const u8,
     verifier: []const u8,
+    nonce: []const u8,
+    expected_client_id: []const u8,
 ) !void {
-    return completeOAuthFromLocalCallbackWithHooks(alloc, provider, callback, oauth_redirect_uri, expected_state, verifier, .{});
+    return completeOAuthFromLocalCallbackWithHooks(alloc, provider, callback, oauth_redirect_uri, expected_state, verifier, nonce, expected_client_id, .{});
 }
 
 pub fn completeOAuthFromLocalCallbackWithHooks(
@@ -210,35 +244,52 @@ pub fn completeOAuthFromLocalCallbackWithHooks(
     oauth_redirect_uri: []const u8,
     expected_state: []const u8,
     verifier: []const u8,
+    nonce: []const u8,
+    expected_client_id: []const u8,
     hooks: Hooks,
 ) !void {
     const spec = oauthSpec(provider) orelse return error.UnsupportedOAuthProvider;
     if (verifier.len == 0) return error.MissingOAuthVerifier;
     if (provider == .openrouter and !std.mem.eql(u8, try openrouterCallbackToken(oauth_redirect_uri), expected_state)) return error.OAuthStateMismatch;
     if (!std.mem.eql(u8, callback.state, expected_state)) return error.OAuthStateMismatch;
-    try emitAuthAudit(alloc, hooks, 1, provider, "login", "oauth", .ok, .info, .{ .text = "oauth login start", .vis = .@"pub" });
+    if (provider == .openai and callback.client_id == null and (expected_client_id.len == 0 or std.mem.eql(u8, expected_client_id, "dynamic_agent_client"))) return error.MissingOAuthClientId;
+    const client_id = callback.client_id orelse expected_client_id;
+    if (provider == .openai and callback.client_id != null and expected_client_id.len > 0 and !std.mem.eql(u8, expected_client_id, "dynamic_agent_client") and !std.mem.eql(u8, client_id, expected_client_id)) return error.OAuthClientIdMismatch;
+    emitAuthAudit(alloc, hooks, 1, provider, "login", "oauth", .ok, .info, .{ .text = "oauth login start", .vis = .@"pub" }) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth start audit failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
 
-    const oauth = hooks.exchange_code(
+    var oauth = hooks.exchange_code(
         alloc,
         spec,
         callback.code,
         callback.state,
         oauth_redirect_uri,
         verifier,
+        if (provider == .openai) client_id else spec.client_id,
+        nonce,
         hooks,
     ) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth token exchange failed: {s}\n", .{@errorName(err)});
         try emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .fail, .err, .{ .text = @errorName(err), .vis = .mask });
         return err;
     };
-    defer {
-        alloc.free(oauth.access);
-        alloc.free(oauth.refresh);
-    }
+    oauth.client_id = alloc.dupe(u8, if (provider == .openai) client_id else spec.client_id) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth metadata allocation failed: {s}\n", .{@errorName(err)});
+        deinitOAuth(alloc, oauth);
+        return err;
+    };
+    defer deinitOAuth(alloc, oauth);
     persistLogin(alloc, provider, oauth, hooks) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth credential persistence failed: {s}\n", .{@errorName(err)});
         try emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .fail, .err, .{ .text = @errorName(err), .vis = .mask });
         return err;
     };
-    try emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .ok, .notice, .{ .text = "oauth login complete", .vis = .@"pub" });
+    emitAuthAudit(alloc, hooks, 2, provider, "login", "oauth", .ok, .notice, .{ .text = "oauth login complete", .vis = .@"pub" }) catch |err| {
+        if (provider == .openai) std.debug.print("[pz auth] OAuth completion audit failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
 }
 
 fn openrouterCallbackToken(uri: []const u8) ![]const u8 {
@@ -288,6 +339,7 @@ fn parseOAuthInputWithState(alloc: std.mem.Allocator, input: []const u8, require
             .code = parsed.code,
             .state = parsed.state,
             .redirect_uri = redirect_out,
+            .client_id = parsed.client_id,
         };
     }
 
@@ -299,6 +351,7 @@ fn parseOAuthInputWithState(alloc: std.mem.Allocator, input: []const u8, require
             .code = try decodeQueryValue(alloc, code_in),
             .state = try decodeQueryValue(alloc, state_in),
             .redirect_uri = null,
+            .client_id = null,
         };
     }
 
@@ -306,6 +359,7 @@ fn parseOAuthInputWithState(alloc: std.mem.Allocator, input: []const u8, require
         .code = try decodeQueryValue(alloc, trimmed),
         .state = null,
         .redirect_uri = null,
+        .client_id = null,
     };
 }
 
@@ -370,8 +424,7 @@ pub fn refreshOAuthForProviderWithHooks(alloc: std.mem.Allocator, provider: Prov
         return err;
     };
     errdefer {
-        alloc.free(new_oauth.access);
-        alloc.free(new_oauth.refresh);
+        deinitOAuth(alloc, new_oauth);
     }
     saveOAuthForProviderWithHooks(alloc, provider, new_oauth, hooks) catch |err| {
         try emitAuthAudit(alloc, hooks, 2, provider, "refresh", "oauth", .fail, .err, .{ .text = @errorName(err), .vis = .mask });
@@ -383,12 +436,13 @@ pub fn refreshOAuthForProviderWithHooks(alloc: std.mem.Allocator, provider: Prov
 
 pub fn fetchRefreshedOAuthForProvider(alloc: std.mem.Allocator, provider: Provider, old: OAuth, hooks: Hooks) !OAuth {
     const spec = oauthSpec(provider) orelse return error.UnsupportedOAuthProvider;
+    if (provider == .openai and old.client_id.len == 0) return error.OpenAIReauthenticationRequired;
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const req_body = try buildRefreshReqBody(ar, spec, old.refresh);
+    const req_body = try buildRefreshReqBody(ar, spec, old.refresh, old.client_id);
 
     var http = try initHttpClient(ar, hooks.ca_file);
     defer http.deinit();
@@ -437,7 +491,21 @@ pub fn fetchRefreshedOAuthForProvider(alloc: std.mem.Allocator, provider: Provid
         return error.RefreshFailed;
     }
 
-    const new_oauth = try parseOAuthTokenResponse(alloc, ar, resp_body, error.RefreshFailed);
+    var new_oauth = try parseOAuthTokenResponse(alloc, ar, resp_body, error.RefreshFailed);
+    errdefer deinitOAuth(alloc, new_oauth);
+    if (new_oauth.id_token.len == 0) {
+        alloc.free(new_oauth.id_token);
+        new_oauth.id_token = try alloc.dupe(u8, old.id_token);
+    }
+    if (new_oauth.scopes.len == 0) {
+        alloc.free(new_oauth.scopes);
+        new_oauth.scopes = try alloc.dupe(u8, old.scopes);
+    }
+    if (provider == .openai and !hasScope(new_oauth.scopes, "chatgpt.tokens.use.direct")) {
+        return error.ChatGPTPlanPermissionMissing;
+    }
+    new_oauth.client_id = try alloc.dupe(u8, old.client_id);
+    new_oauth.subject = try alloc.dupe(u8, old.subject);
     return new_oauth;
 }
 
@@ -513,6 +581,7 @@ fn buildTokenReqBody(
     state: []const u8,
     oauth_redirect_uri: []const u8,
     verifier: []const u8,
+    client_id: []const u8,
 ) !TokenReq {
     if (spec.provider == .openrouter) return .{
         .content_type = "application/json",
@@ -530,11 +599,11 @@ fn buildTokenReqBody(
             };
             break :blk .{
                 .content_type = tokenReqContentType(spec),
-                .body = try std.json.Stringify.valueAlloc(ar, Body{
+            .body = try std.json.Stringify.valueAlloc(ar, Body{
                     .grant_type = "authorization_code",
                     .code = code,
                     .redirect_uri = oauth_redirect_uri,
-                    .client_id = spec.client_id,
+                    .client_id = client_id,
                     .code_verifier = verifier,
                     .state = state,
                 }, .{}),
@@ -544,12 +613,14 @@ fn buildTokenReqBody(
             const code_enc = try encodeFormComponentAlloc(ar, code);
             const verifier_enc = try encodeFormComponentAlloc(ar, verifier);
             const redirect_enc = try encodeFormComponentAlloc(ar, oauth_redirect_uri);
+            const client_enc = try encodeFormComponentAlloc(ar, client_id);
+            const resource_part = if (spec.resource) |resource| try std.fmt.allocPrint(ar, "&resource={s}", .{resource}) else "";
             break :blk .{
                 .content_type = tokenReqContentType(spec),
                 .body = try std.fmt.allocPrint(
                     ar,
-                    "grant_type=authorization_code&client_id={s}&code={s}&code_verifier={s}&redirect_uri={s}",
-                    .{ spec.client_id, code_enc, verifier_enc, redirect_enc },
+                    "grant_type=authorization_code&client_id={s}&code={s}&code_verifier={s}&redirect_uri={s}{s}",
+                    .{ client_enc, code_enc, verifier_enc, redirect_enc, resource_part },
                 ),
             };
         },
@@ -563,7 +634,7 @@ fn buildTokenReqBody(
                 .body = try std.fmt.allocPrint(
                     ar,
                     "grant_type=authorization_code&client_id={s}&code={s}&state={s}&code_verifier={s}&redirect_uri={s}",
-                    .{ spec.client_id, code_enc, state_enc, verifier_enc, redirect_enc },
+                    .{ client_id, code_enc, state_enc, verifier_enc, redirect_enc },
                 ),
             };
         },
@@ -574,6 +645,7 @@ fn buildRefreshReqBody(
     ar: std.mem.Allocator,
     spec: *const OAuthSpec,
     refresh_token: []const u8,
+    client_id: []const u8,
 ) !TokenReq {
     return switch (spec.token_body) {
         .json_with_state => blk: {
@@ -589,7 +661,7 @@ fn buildRefreshReqBody(
                     .body = try std.json.Stringify.valueAlloc(ar, Body{
                         .grant_type = "refresh_token",
                         .refresh_token = refresh_token,
-                        .client_id = spec.client_id,
+                        .client_id = if (client_id.len > 0) client_id else spec.client_id,
                         .scope = scope,
                     }, .{}),
                 };
@@ -604,18 +676,20 @@ fn buildRefreshReqBody(
                 .body = try std.json.Stringify.valueAlloc(ar, Body{
                     .grant_type = "refresh_token",
                     .refresh_token = refresh_token,
-                    .client_id = spec.client_id,
+                    .client_id = if (client_id.len > 0) client_id else spec.client_id,
                 }, .{}),
             };
         },
         .form_no_state, .form_with_state => blk: {
             const refresh_enc = try encodeFormComponentAlloc(ar, refresh_token);
+            const client_enc = try encodeFormComponentAlloc(ar, if (client_id.len > 0) client_id else spec.client_id);
+            const resource_part = if (spec.resource) |resource| try std.fmt.allocPrint(ar, "&resource={s}", .{resource}) else "";
             break :blk .{
                 .content_type = tokenReqContentType(spec),
                 .body = try std.fmt.allocPrint(
                     ar,
-                    "grant_type=refresh_token&client_id={s}&refresh_token={s}",
-                    .{ spec.client_id, refresh_enc },
+                    "grant_type=refresh_token&client_id={s}&refresh_token={s}{s}",
+                    .{ client_enc, refresh_enc, resource_part },
                 ),
             };
         },
@@ -632,10 +706,15 @@ fn parseOAuthTokenResponse(
         access_token: []const u8,
         refresh_token: []const u8,
         expires_in: i64,
+        id_token: ?[]const u8 = null,
+        scope: ?[]const u8 = null,
+        token_type: []const u8,
     }, ar, resp_body, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch return parse_err;
+    if (!std.ascii.eqlIgnoreCase(parsed.value.token_type, "Bearer")) return parse_err;
+    if (parsed.value.access_token.len == 0 or parsed.value.refresh_token.len == 0 or parsed.value.expires_in <= 0) return parse_err;
 
     const now_ms = core_time.milliTimestamp();
     const expires = now_ms + parsed.value.expires_in * 1000 - 5 * 60 * 1000;
@@ -644,11 +723,17 @@ fn parseOAuthTokenResponse(
     errdefer alloc.free(access);
     const refresh = try alloc.dupe(u8, parsed.value.refresh_token);
     errdefer alloc.free(refresh);
+    const id_token = if (parsed.value.id_token) |v| try alloc.dupe(u8, v) else try alloc.dupe(u8, "");
+    errdefer alloc.free(id_token);
+    const scopes = if (parsed.value.scope) |v| try alloc.dupe(u8, v) else try alloc.dupe(u8, "");
+    errdefer alloc.free(scopes);
 
     return .{
         .access = access,
         .refresh = refresh,
         .expires = expires,
+        .id_token = id_token,
+        .scopes = scopes,
     };
 }
 
@@ -659,13 +744,15 @@ pub fn exchangeAuthorizationCode(
     state: []const u8,
     oauth_redirect_uri: []const u8,
     verifier: []const u8,
+    client_id: []const u8,
+    nonce: []const u8,
     hooks: Hooks,
 ) !OAuth {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const token_req = try buildTokenReqBody(ar, spec, code, state, oauth_redirect_uri, verifier);
+    const token_req = try buildTokenReqBody(ar, spec, code, state, oauth_redirect_uri, verifier, client_id);
 
     var http = try initHttpClient(ar, hooks.ca_file);
     defer http.deinit();
@@ -721,7 +808,31 @@ pub fn exchangeAuthorizationCode(
         errdefer alloc.free(access);
         return .{ .access = access, .refresh = try alloc.dupe(u8, ""), .expires = std.math.maxInt(i64) };
     }
-    return parseOAuthTokenResponse(alloc, ar, resp_body, error.TokenExchangeFailed);
+    const oauth = try parseOAuthTokenResponse(alloc, ar, resp_body, error.TokenExchangeFailed);
+    if (!hasScope(oauth.scopes, "chatgpt.tokens.use.direct") or oauth.id_token.len == 0 or !jwtHasNonce(ar, oauth.id_token, nonce)) {
+        alloc.free(oauth.access);
+        alloc.free(oauth.refresh);
+        alloc.free(oauth.id_token);
+        alloc.free(oauth.scopes);
+        return error.ChatGPTPlanPermissionMissing;
+    }
+    return oauth;
+}
+
+/// Parse the OIDC nonce claim before saving credentials. The API server still
+/// validates the access token; this check prevents a code/token mix-up locally.
+fn jwtHasNonce(ar: std.mem.Allocator, token: []const u8, expected: []const u8) bool {
+    if (expected.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, token, '.');
+    _ = parts.next() orelse return false;
+    const payload = parts.next() orelse return false;
+    if (parts.next() == null or parts.next() != null) return false;
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const size = decoder.calcSizeForSlice(payload) catch return false;
+    const bytes = ar.alloc(u8, size) catch return false;
+    decoder.decode(bytes, payload) catch return false;
+    const claims = std.json.parseFromSlice(struct { nonce: []const u8 }, ar, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    return std.mem.eql(u8, claims.value.nonce, expected);
 }
 
 // ── HTTP helpers ───────────────────────────────────────────────────────
@@ -792,6 +903,12 @@ fn isInvalidGrant(body: []const u8) bool {
     return std.mem.indexOf(u8, body, "invalid_grant") != null;
 }
 
+fn hasScope(scope_list: []const u8, wanted: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, scope_list, ' ');
+    while (it.next()) |scope| if (std.mem.eql(u8, scope, wanted)) return true;
+    return false;
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────
 
 const AuditRows = struct {
@@ -809,15 +926,17 @@ const AuditRows = struct {
     }
 };
 
-test "beginOAuthWithRedirect encodes callback URI and codex params" {
+test "beginOAuthWithRedirect starts Sign in with ChatGPT using PKCE" {
     var flow = try beginOAuthWithRedirect(std.testing.allocator, .openai, "http://127.0.0.1:54321/auth/callback");
     defer flow.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.startsWith(u8, flow.url, "https://auth.openai.com/oauth/authorize?"));
-    try std.testing.expect(std.mem.indexOf(u8, flow.url, "client_id=app_EMoamEEZ73f0CkXaXp7hrann") != null);
+    try std.testing.expect(std.mem.startsWith(u8, flow.url, "https://auth.openai.com/api/accounts/authorize?"));
+    try std.testing.expect(std.mem.indexOf(u8, flow.url, "client_id=dynamic_agent_client") != null);
     try std.testing.expect(std.mem.indexOf(u8, flow.url, "redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fauth%2Fcallback") != null);
-    try std.testing.expect(std.mem.indexOf(u8, flow.url, "codex_cli_simplified_flow=true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, flow.url, "originator=pz") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flow.url, "chatgpt.tokens.use.direct") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flow.url, "code_challenge_method=S256") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flow.url, "nonce=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flow.url, "ext_agent_host_id=urn%3Auuid%3A") != null);
 }
 
 test "parseOAuthInput supports code#state" {
@@ -919,6 +1038,7 @@ test "completeOAuthFromLocalCallback rejects mismatched state (openai)" {
     const cb = oauth_callback.CodeState{
         .code = code,
         .state = state,
+        .client_id = null,
     };
     try std.testing.expectError(
         error.OAuthStateMismatch,
@@ -929,6 +1049,8 @@ test "completeOAuthFromLocalCallback rejects mismatched state (openai)" {
             "http://127.0.0.1:1234/auth/callback",
             "state-b",
             "verifier-x",
+            "nonce-x",
+            "dynamic_agent_client",
         ),
     );
 }
@@ -938,7 +1060,7 @@ test "buildRefreshReqBody uses provider-specific body shape" {
     defer arena.deinit();
     const ar = arena.allocator();
 
-    const oa = try buildRefreshReqBody(ar, &openai_spec, "rt 2");
+    const oa = try buildRefreshReqBody(ar, &openai_spec, "rt 2", "oaiapp_test");
     try std.testing.expectEqualStrings("application/x-www-form-urlencoded", oa.content_type);
     try std.testing.expect(std.mem.indexOf(u8, oa.body, "grant_type=refresh_token") != null);
     try std.testing.expect(std.mem.indexOf(u8, oa.body, "refresh_token=rt+2") != null);
@@ -956,6 +1078,7 @@ test "buildTokenReqBody form body escapes reserved characters" {
         "unused",
         "http://127.0.0.1:1455/auth/callback?q=a+b",
         "v+1/2",
+        "oaiapp_test",
     );
     try std.testing.expectEqualStrings("application/x-www-form-urlencoded", req.content_type);
     try std.testing.expect(std.mem.indexOf(u8, req.body, "grant_type=authorization_code") != null);
@@ -1094,7 +1217,7 @@ test "OpenRouter authorization binds random callback and uses PKCE" {
     try std.testing.expectError(error.InvalidOAuthRedirect, beginOAuth(alloc, .openrouter));
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const req = try buildTokenReqBody(arena.allocator(), &openrouter_spec, "code", "", redirect, "verifier");
+    const req = try buildTokenReqBody(arena.allocator(), &openrouter_spec, "code", "", redirect, "verifier", "");
     try std.testing.expectEqualStrings("application/json", req.content_type);
     try std.testing.expectEqualStrings("{\"code\":\"code\",\"code_verifier\":\"verifier\",\"code_challenge_method\":\"S256\"}", req.body);
 }

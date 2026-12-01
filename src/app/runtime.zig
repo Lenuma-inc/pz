@@ -4888,19 +4888,35 @@ const AuthReq = struct {
 var pending_oauth_verifier: ?struct {
     prov: core.providers.auth.Provider,
     verifier: []u8,
+    nonce: []u8,
+    client_id: []u8,
     alloc: std.mem.Allocator,
 
     fn deinit(self: *@This()) void {
         self.alloc.free(self.verifier);
+        self.alloc.free(self.nonce);
+        self.alloc.free(self.client_id);
         self.* = undefined;
     }
 } = null;
 
-fn storePendingVerifier(alloc: std.mem.Allocator, prov: core.providers.auth.Provider, verifier: []const u8) void {
+fn storePendingVerifier(alloc: std.mem.Allocator, prov: core.providers.auth.Provider, verifier: []const u8, nonce: []const u8, client_id: []const u8) void {
     clearPendingVerifier();
+    const verifier_copy = alloc.dupe(u8, verifier) catch return;
+    const nonce_copy = alloc.dupe(u8, nonce) catch {
+        alloc.free(verifier_copy);
+        return;
+    };
+    const client_copy = alloc.dupe(u8, client_id) catch {
+        alloc.free(verifier_copy);
+        alloc.free(nonce_copy);
+        return;
+    };
     pending_oauth_verifier = .{
         .prov = prov,
-        .verifier = alloc.dupe(u8, verifier) catch return,
+        .verifier = verifier_copy,
+        .nonce = nonce_copy,
+        .client_id = client_copy,
         .alloc = alloc,
     };
 }
@@ -4914,6 +4930,18 @@ fn takePendingVerifier(prov: core.providers.auth.Provider) ?[]const u8 {
     const pv = pending_oauth_verifier orelse return null;
     if (pv.prov != prov) return null;
     return pv.verifier;
+}
+
+fn takePendingNonce(prov: core.providers.auth.Provider) ?[]const u8 {
+    const pv = pending_oauth_verifier orelse return null;
+    if (pv.prov != prov) return null;
+    return pv.nonce;
+}
+
+fn takePendingClientId(prov: core.providers.auth.Provider) ?[]const u8 {
+    const pv = pending_oauth_verifier orelse return null;
+    if (pv.prov != prov) return null;
+    return pv.client_id;
 }
 
 fn parseAuthReq(arg: []const u8, provider_hint: ?[]const u8) !AuthReq {
@@ -4993,8 +5021,10 @@ fn runLoginFlow(
             try out.writeAll("no pending oauth verifier; start a new /login flow first\n");
             return false;
         };
+        const nonce = takePendingNonce(req.prov) orelse return error.MissingOAuthNonce;
+        const client_id = takePendingClientId(req.prov) orelse return error.MissingOAuthClientId;
         defer clearPendingVerifier();
-        core.providers.auth.completeOAuthWithHooks(alloc, req.prov, req.key, verifier, hooks) catch |err| {
+        core.providers.auth.completeOAuthWithHooks(alloc, req.prov, req.key, verifier, nonce, client_id, hooks) catch |err| {
             const em = try report.cli(alloc, info.complete_action, err);
             defer alloc.free(em);
             try out.writeAll(em);
@@ -5031,8 +5061,11 @@ fn runOAuthCallbackLogin(
     try out.writeAll("waiting for oauth callback...\n");
 
     var callback = listener.waitForCodeState(alloc, 5 * 60 * 1000) catch |err| {
-        if (err != error.OAuthCallbackTimeout) return err;
-        storePendingVerifier(alloc, prov, flow.verifier);
+        if (err != error.OAuthCallbackTimeout) {
+            if (prov == .openai) std.debug.print("[pz auth] OAuth callback handler failed: {s}\n", .{@errorName(err)});
+            return err;
+        }
+        storePendingVerifier(alloc, prov, flow.verifier, flow.nonce, flow.client_id);
         try writeTextLine(alloc, out, "auth url: {s}\n", .{flow.url});
         try out.writeAll("if your browser showed localhost callback URL, run:\n");
         try writeTextLine(alloc, out, "  /login {s} <callback-url>\n", .{oauth_name});
@@ -5047,6 +5080,8 @@ fn runOAuthCallbackLogin(
         listener.redirect_uri,
         flow.state,
         flow.verifier,
+        flow.nonce,
+        flow.client_id,
         hooks,
     );
     clearPendingVerifier();
@@ -5078,8 +5113,10 @@ fn runRpcLogin(alloc: std.mem.Allocator, req: RpcReq, hooks: core.providers.auth
     }
     if (kind == .oauth_complete) {
         const verifier = takePendingVerifier(auth_req.prov) orelse return error.MissingOAuthVerifier;
+        const nonce = takePendingNonce(auth_req.prov) orelse return error.MissingOAuthNonce;
+        const client_id = takePendingClientId(auth_req.prov) orelse return error.MissingOAuthClientId;
         defer clearPendingVerifier();
-        try core.providers.auth.completeOAuthWithHooks(alloc, auth_req.prov, auth_req.key, verifier, hooks);
+        try core.providers.auth.completeOAuthWithHooks(alloc, auth_req.prov, auth_req.key, verifier, nonce, client_id, hooks);
         return std.fmt.allocPrint(alloc, "{s} oauth login complete\n", .{core.providers.auth.providerName(auth_req.prov)});
     }
     if (auth_req.key.len == 0) {

@@ -15,10 +15,12 @@ pub const Opts = struct {
 pub const CodeState = struct {
     code: []u8,
     state: []u8,
+    client_id: ?[]u8 = null,
 
     pub fn deinit(self: *CodeState, alloc: std.mem.Allocator) void {
         alloc.free(self.code);
         alloc.free(self.state);
+        if (self.client_id) |v| alloc.free(v);
         self.* = undefined;
     }
 };
@@ -114,7 +116,10 @@ pub const Listener = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = try std.posix.poll(&fds, remaining_ms);
+            const ready = std.posix.poll(&fds, remaining_ms) catch |err| {
+                std.debug.print("[pz auth callback] poll failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
             if (ready == 0) return error.OAuthCallbackTimeout;
 
             if (self.tryAcceptOne(alloc)) |out| {
@@ -133,21 +138,30 @@ pub const Listener = struct {
 
     /// Accept a single connection and try to extract code+state from it.
     fn tryAcceptOne(self: *Listener, alloc: std.mem.Allocator) !CodeState {
-        const conn = try self.server.accept(sys.io);
+        const conn = self.server.accept(sys.io) catch |err| {
+            std.debug.print("[pz auth callback] accept failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
         defer conn.close(sys.io);
 
         // Reject non-loopback peers.
         if (!isLoopback(conn.socket.address)) return error.NonLoopbackPeer;
 
         // Set per-connection read deadline to abort trickle/stalled clients.
-        try setRecvTimeout(conn.socket.handle, self.read_deadline_ms);
+        setRecvTimeout(conn.socket.handle, self.read_deadline_ms) catch |err| {
+            std.debug.print("[pz auth callback] socket timeout setup failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
 
         var req_buf: [8192]u8 = undefined;
         var req_len: usize = 0;
         while (req_len < req_buf.len) {
             const n = fdRead(conn.socket.handle, req_buf[req_len..]) catch |err| switch (err) {
                 error.WouldBlock => return error.OAuthReadTimeout,
-                else => return err,
+                else => {
+                    std.debug.print("[pz auth callback] request read failed: {s}\n", .{@errorName(err)});
+                    return err;
+                },
             };
             if (n == 0) break;
             req_len += n;
@@ -179,9 +193,15 @@ pub const Listener = struct {
         }
 
         if (self.success_redirect_url) |url| {
-            try writeRedirect(conn.socket.handle, url);
+            writeRedirect(conn.socket.handle, url) catch |err| {
+                std.debug.print("[pz auth callback] browser redirect failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
         } else {
-            try writeHtml(conn.socket.handle, "200 OK", callback_ok_body);
+            writeHtml(conn.socket.handle, "200 OK", callback_ok_body) catch |err| {
+                std.debug.print("[pz auth callback] browser response failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
         }
         return out;
     }
@@ -196,6 +216,8 @@ pub fn parseCodeQuery(alloc: std.mem.Allocator, query: []const u8, require_state
     errdefer if (code) |v| alloc.free(v);
     var state: ?[]u8 = null;
     errdefer if (state) |v| alloc.free(v);
+    var client_id: ?[]u8 = null;
+    errdefer if (client_id) |v| alloc.free(v);
 
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |pair| {
@@ -204,12 +226,19 @@ pub fn parseCodeQuery(alloc: std.mem.Allocator, query: []const u8, require_state
         const name = pair[0..eq];
         const value = pair[eq + 1 ..];
 
-        if (std.mem.eql(u8, name, "code") and code == null) {
+        if (std.mem.eql(u8, name, "code")) {
+            if (code != null) return error.InvalidOAuthInput;
             code = try decodeQueryValue(alloc, value);
             continue;
         }
-        if (std.mem.eql(u8, name, "state") and state == null) {
+        if (std.mem.eql(u8, name, "state")) {
+            if (state != null) return error.InvalidOAuthInput;
             state = try decodeQueryValue(alloc, value);
+            continue;
+        }
+        if (std.mem.eql(u8, name, "client_id")) {
+            if (client_id != null) return error.InvalidOAuthInput;
+            client_id = try decodeQueryValue(alloc, value);
             continue;
         }
     }
@@ -217,6 +246,7 @@ pub fn parseCodeQuery(alloc: std.mem.Allocator, query: []const u8, require_state
     return .{
         .code = code orelse return error.InvalidOAuthInput,
         .state = state orelse if (require_state) return error.InvalidOAuthInput else try alloc.dupe(u8, ""),
+        .client_id = client_id,
     };
 }
 
@@ -259,10 +289,13 @@ fn setRecvTimeout(fd: std.posix.fd_t, ms: u32) !void {
 }
 
 fn writeHtml(fd: std.posix.fd_t, status: []const u8, body: []const u8) !void {
-    var header: [256]u8 = undefined;
+    // Keep enough room for the security headers below. The previous 256-byte
+    // buffer was too small, causing bufPrint to return NoSpaceLeft and the
+    // browser's callback connection to close before OAuth could complete.
+    var header: [512]u8 = undefined;
     const hdr = try std.fmt.bufPrint(
         &header,
-        "HTTP/1.1 {s}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {s}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nPragma: no-cache\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status, body.len },
     );
     try writeAllFd(fd, hdr);
@@ -314,10 +347,23 @@ fn fdWrite(fd: std.posix.fd_t, bytes: []const u8) !usize {
     }
 }
 
+const callback_page_style =
+    "<style>\n" ++
+    "*{box-sizing:border-box}html{min-height:100%;background:#090d16}body{min-height:100vh;margin:0;display:grid;place-items:center;padding:28px;color:#edf2ff;font:16px/1.6 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:radial-gradient(ellipse at 50% 0%,#172641 0%,#0c1321 42%,#090d16 78%)}\n" ++
+    ".shell{width:min(100%,480px)}.brand{display:flex;align-items:center;gap:11px;margin:0 0 18px 4px;color:#aab8d2;font-size:13px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}.brand-mark{display:grid;width:30px;height:30px;place-items:center;border:1px solid #344663;border-radius:10px;background:#17243a;color:#b8d5ff;font-size:15px;letter-spacing:0}\n" ++
+    ".card{position:relative;overflow:hidden;padding:40px;border:1px solid #26344a;border-radius:24px;background:linear-gradient(145deg,rgba(23,34,53,.97),rgba(14,21,34,.98));box-shadow:0 28px 90px rgba(0,0,0,.42)}.card:before{position:absolute;top:0;left:40px;right:40px;height:1px;background:linear-gradient(90deg,transparent,#8bb8ff,transparent);content:''}.icon{display:grid;width:58px;height:58px;place-items:center;margin-bottom:25px;border:1px solid #38644f;border-radius:18px;background:#142c27;color:#82e0b0;font-size:27px}.icon.error{border-color:#67434b;background:#321d26;color:#ff9aa5}\n" ++
+    ".eyebrow{margin:0 0 8px;color:#8fa6c8;font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase}h1{margin:0;color:#f4f7ff;font-size:clamp(25px,6vw,32px);line-height:1.2;letter-spacing:-.035em}.copy{margin:15px 0 0;color:#b1bfd5;font-size:15px}.hint{display:flex;align-items:center;gap:10px;margin-top:28px;padding:13px 15px;border:1px solid #293a53;border-radius:13px;background:rgba(9,15,25,.45);color:#c4d0e2;font-size:13px}.hint-dot{flex:none;width:8px;height:8px;border-radius:50%;background:#82e0b0;box-shadow:0 0 12px rgba(130,224,176,.5)}.foot{margin:17px 4px 0;color:#71819b;font-size:12px;text-align:center}\n" ++
+    "@media(max-width:520px){body{padding:18px}.card{padding:30px 24px;border-radius:20px}.card:before{left:24px;right:24px}}</style>";
+
 const callback_ok_body =
-    "<!doctype html><html><body><h1>Login complete</h1><p>You can return to pz.</p></body></html>";
+    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#090d16\"><title>Вернитесь в pz</title>" ++
+    callback_page_style ++
+    "</head><body><main class=\"shell\"><div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\">p</span><span>pz · sign in</span></div><section class=\"card\" aria-labelledby=\"title\"><div class=\"icon\" aria-hidden=\"true\">✓</div><p class=\"eyebrow\">Ответ получен</p><h1 id=\"title\">Вернитесь в pz</h1><p class=\"copy\">Браузер передал ответ авторизации. Переключитесь обратно в приложение — оно завершит вход.</p><div class=\"hint\"><span class=\"hint-dot\" aria-hidden=\"true\"></span><span>Эту вкладку можно закрыть</span></div></section><p class=\"foot\">Безопасное соединение · данные не отображаются на этой странице</p></main></body></html>";
+
 const callback_error_body =
-    "<!doctype html><html><body><h1>Login failed</h1><p>Missing or invalid OAuth callback parameters.</p></body></html>";
+    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#090d16\"><title>Не удалось принять ответ</title>" ++
+    callback_page_style ++
+    "</head><body><main class=\"shell\"><div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\">p</span><span>pz · sign in</span></div><section class=\"card\" aria-labelledby=\"title\"><div class=\"icon error\" aria-hidden=\"true\">!</div><p class=\"eyebrow\">Ответ не принят</p><h1 id=\"title\">Не удалось завершить вход</h1><p class=\"copy\">Ссылка авторизации неполная или устарела. Вернитесь в pz и начните вход заново.</p><div class=\"hint\"><span class=\"hint-dot\" aria-hidden=\"true\"></span><span>Не пересылайте ссылку авторизации</span></div></section><p class=\"foot\">pz · локальная страница авторизации</p></main></body></html>";
 
 fn sendTestCallback(port: u16, req: []const u8) void {
     std.Io.sleep(sys.io, .fromMilliseconds(20), .awake) catch return;

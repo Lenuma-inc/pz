@@ -51,6 +51,17 @@ fn readPathAlloc(ar: std.mem.Allocator, path: []const u8) ![]u8 {
     return Dir.cwd().readFileAlloc(sys.io, path, ar, .limited(auth_file_limit));
 }
 
+/// Read the primary credential file without following symlinks or accepting
+/// hardlinks. Auth data is secret, so do not use the generic path reader here.
+fn readAuthPathAlloc(ar: std.mem.Allocator, home: []const u8) ![]u8 {
+    const dir_path = try primaryAuthDir(ar, home);
+    var dir = try openAuthDir(dir_path, .{});
+    defer dir.close(sys.io);
+    const file = try fs_secure.openConfined(dir, "auth.json", .{});
+    defer file.close(sys.io);
+    return readOpenFileAlloc(ar, file);
+}
+
 fn readOpenFileAlloc(ar: std.mem.Allocator, file: File) ![]u8 {
     var buffer: [4096]u8 = undefined;
     var reader = file.readerStreaming(sys.io, &buffer);
@@ -197,7 +208,7 @@ pub fn loadFileAuthForProvider(alloc: std.mem.Allocator, home: []const u8, provi
         defer file.close(sys.io);
         break :blk readOpenFileAlloc(ar, file) catch return error.AuthNotFound;
     } else blk: {
-        break :blk readPathAlloc(ar, path) catch return error.AuthNotFound;
+        break :blk readAuthPathAlloc(ar, home) catch return error.AuthNotFound;
     };
 
     // Strict parsing for primary path; allow unknown fields for legacy compat
@@ -231,6 +242,10 @@ pub fn loadFileAuthForProvider(alloc: std.mem.Allocator, home: []const u8, provi
                     .access = access_duped,
                     .refresh = refresh_duped,
                     .expires = if (expires == 0) 0 else expires, // 0 = always-expired, triggers refresh
+                    .client_id = if (entry.client_id) |v| try alloc.dupe(u8, v) else "",
+                    .id_token = if (entry.id_token) |v| try alloc.dupe(u8, v) else "",
+                    .subject = if (entry.subject) |v| try alloc.dupe(u8, v) else "",
+                    .scopes = if (entry.scopes) |v| try alloc.dupe(u8, v) else "",
                 },
             };
         },
@@ -243,6 +258,53 @@ pub fn loadFileAuthForProvider(alloc: std.mem.Allocator, home: []const u8, provi
 
 // ── Saving ─────────────────────────────────────────────────────────────
 
+/// Return the persistent host identifier required by Sign in with ChatGPT.
+/// It is stored in the existing private auth file so sign-ins survive restarts.
+pub fn getOrCreateChatGPTHostId(alloc: std.mem.Allocator, hooks: Hooks) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const home = try resolveHome(ar, hooks);
+    var file: AuthFile = .{};
+    if (readAuthPathAlloc(ar, home)) |raw| {
+        file = (try std.json.parseFromSlice(AuthFile, ar, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true })).value;
+        if (file.ext_agent_host_id) |existing| return try alloc.dupe(u8, existing);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var random: [16]u8 = undefined;
+    try sys.io.randomSecure(&random);
+    random[6] = (random[6] & 0x0f) | 0x40;
+    random[8] = (random[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(random, .lower);
+    const host_id = try std.fmt.allocPrint(alloc, "urn:uuid:{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] });
+    errdefer alloc.free(host_id);
+    file.ext_agent_host_id = host_id;
+    const dir_path = try primaryAuthDir(ar, home);
+    try fs_secure.ensureDirPath(dir_path);
+    const out = try std.json.Stringify.valueAlloc(ar, file, .{ .whitespace = .indent_2 });
+    try atomicAuthWrite(dir_path, "auth.json", out);
+    return host_id;
+}
+
+pub fn getOpenAIClientId(alloc: std.mem.Allocator, hooks: Hooks) !?[]u8 {
+    const home = try resolveHome(alloc, hooks);
+    defer alloc.free(home);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const loaded = loadFileAuthForProvider(arena.allocator(), home, .openai) catch |err| switch (err) {
+        error.AuthNotFound => return null,
+        else => return err,
+    };
+    const oauth = switch (loaded) {
+        .oauth => |value| value,
+        .api_key => return null,
+    };
+    if (oauth.client_id.len == 0 or oauth.client_id.len > 200) return null;
+    return try alloc.dupe(u8, oauth.client_id);
+}
+
 /// Shared read-modify-write for auth entries (OAuth tokens and API keys).
 pub fn saveAuthEntry(alloc: std.mem.Allocator, home: []const u8, provider: Provider, entry: AuthEntry) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -252,10 +314,9 @@ pub fn saveAuthEntry(alloc: std.mem.Allocator, home: []const u8, provider: Provi
     const home_dup = try ar.dupe(u8, home);
     const dir_path = try primaryAuthDir(ar, home_dup);
     try fs_secure.ensureDirPath(dir_path);
-    const path = try authFilePath(ar, home_dup);
 
     var auth_file: AuthFile = .{};
-    if (readPathAlloc(ar, path)) |raw| {
+    if (readAuthPathAlloc(ar, home_dup)) |raw| {
         auth_file = (try std.json.parseFromSlice(AuthFile, ar, raw, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
@@ -293,6 +354,10 @@ fn saveOAuthForProviderHome(alloc: std.mem.Allocator, home: []const u8, provider
         .access = oauth.access,
         .refresh = oauth.refresh,
         .expires = oauth.expires,
+        .client_id = if (oauth.client_id.len > 0) oauth.client_id else null,
+        .id_token = if (oauth.id_token.len > 0) oauth.id_token else null,
+        .subject = if (oauth.subject.len > 0) oauth.subject else null,
+        .scopes = if (oauth.scopes.len > 0) oauth.scopes else null,
     });
 }
 
@@ -338,8 +403,7 @@ fn listLoggedInHome(alloc: std.mem.Allocator, home: []const u8) ![]Provider {
     const ar = arena.allocator();
 
     var merged: AuthFile = .{};
-    const path = authFilePath(ar, home) catch return try alloc.alloc(Provider, 0);
-    const raw = readPathAlloc(ar, path) catch return try alloc.alloc(Provider, 0);
+    const raw = readAuthPathAlloc(ar, home) catch return try alloc.alloc(Provider, 0);
     const parsed = std.json.parseFromSlice(AuthFile, ar, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
@@ -373,8 +437,7 @@ fn logoutHomeWithHooks(alloc: std.mem.Allocator, home: []const u8, provider: Pro
 
     const home_dup = try ar.dupe(u8, home);
     const dir_path = try primaryAuthDir(ar, home_dup);
-    const path = try authFilePath(ar, home_dup);
-    const raw = readPathAlloc(ar, path) catch |err| {
+    const raw = readAuthPathAlloc(ar, home_dup) catch |err| {
         if (err == error.FileNotFound) {
             try emitAuthAudit(alloc, hooks, 2, provider, "logout", "stored", .ok, .notice, .{ .text = "logout noop", .vis = .@"pub" });
             return;

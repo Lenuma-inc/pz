@@ -16,11 +16,11 @@ pub fn Config(comptime tag: auth_mod.Provider) type {
         pub const api_path = if (tag == .openrouter) "/api/v1/responses" else "/v1/responses";
 
         pub fn apiUri(is_sub: bool) std.Uri {
-            const codex = tag == .openai and is_sub;
+            _ = is_sub;
             return .{
                 .scheme = "https",
-                .host = .{ .raw = if (codex) "chatgpt.com" else api_host },
-                .path = .{ .raw = if (codex) "/backend-api/codex/responses" else api_path },
+                .host = .{ .raw = api_host },
+                .path = .{ .raw = api_path },
             };
         }
 
@@ -50,9 +50,7 @@ pub fn Config(comptime tag: auth_mod.Provider) type {
                     const bearer = try std.fmt.allocPrint(ar, "Bearer {s}", .{oauth.access});
                     try hdrs.append(ar, .{ .name = "authorization", .value = bearer });
                     if (tag == .openrouter) return hdrs;
-                    try hdrs.append(ar, .{ .name = "chatgpt-account-id", .value = try accountId(ar, oauth.access) });
-                    try hdrs.append(ar, .{ .name = "OpenAI-Beta", .value = "responses=experimental" });
-                    try hdrs.append(ar, .{ .name = "originator", .value = "pz" });
+                    if (tag == .openai and oauth.client_id.len == 0) return error.ChatGPTOAuthRegistrationRequired;
                     try hdrs.append(ar, .{ .name = "accept", .value = "text/event-stream" });
                 },
                 .api_key => |key| {
@@ -64,7 +62,12 @@ pub fn Config(comptime tag: auth_mod.Provider) type {
         }
 
         pub fn buildBody(alloc: std.mem.Allocator, req: providers.Request, is_sub: bool) ![]u8 {
-            return buildBodyForAuth(alloc, req, tag == .openai and is_sub);
+            return buildBodyForAuth(alloc, req, tag == .openai and is_sub, tag == .openai);
+        }
+
+        pub fn includesPromptCacheKey(model: []const u8) bool {
+            _ = model;
+            return true;
         }
 
         pub fn parseSseData(self: anytype, data: []const u8) anyerror!?providers.Event {
@@ -128,6 +131,7 @@ const DeltaEv = struct {
 
 const InputTokensDetails = struct {
     cached_tokens: ?u64 = null,
+    cache_write_tokens: ?u64 = null,
 };
 
 const OaiUsage = struct {
@@ -149,6 +153,8 @@ const CompletedEv = struct {
 
 const ErrorObj = struct {
     message: ?[]const u8 = null,
+    code: ?[]const u8 = null,
+    param: ?[]const u8 = null,
 };
 
 const ErrorEv = struct {
@@ -205,7 +211,7 @@ fn parseSseDataImpl(self: anytype, data: []const u8) !?providers.Event {
         .refusal_delta => onTextDelta(ar, data),
         .reasoning_delta => onReasoningDelta(ar, data),
         .completed => onCompleted(self, ar, data),
-        .failed => onFailed(self),
+        .failed => onFailed(self, ar, data),
         .error_ev => onError(self, ar, data),
         .limits => blk: {
             const quota = @import("limits.zig");
@@ -342,6 +348,10 @@ fn onCompleted(self: anytype, ar: std.mem.Allocator, data: []const u8) !?provide
         const details = u.input_tokens_details orelse break :blk @as(u64, 0);
         break :blk details.cached_tokens orelse 0;
     } else 0;
+    const cache_write = if (usage) |u| blk: {
+        const details = u.input_tokens_details orelse break :blk @as(u64, 0);
+        break :blk details.cache_write_tokens orelse 0;
+    } else 0;
 
     if (std.c.getenv("PZ_OPENAI_DEBUG")) |debug| {
         if (std.mem.eql(u8, std.mem.span(debug), "1")) {
@@ -359,9 +369,10 @@ fn onCompleted(self: anytype, ar: std.mem.Allocator, data: []const u8) !?provide
                     }
                 }
             }
-            std.debug.print("[pz openai usage] input={d} cache_read={d} uncached={d} output={d}\n", .{
+            std.debug.print("[pz openai usage] input={d} cache_read={d} cache_write={d} uncached={d} output={d}\n", .{
                 in_tok,
                 cache_read,
+                cache_write,
                 in_tok -| cache_read,
                 out_tok,
             });
@@ -381,17 +392,20 @@ fn onCompleted(self: anytype, ar: std.mem.Allocator, data: []const u8) !?provide
     const usage_ev: providers.Event = .{ .usage = .{
         .in_tok = in_tok,
         .out_tok = out_tok,
-        .tot_tok = if (total_tok > 0) total_tok else in_tok + out_tok + cache_read,
+        .tot_tok = if (total_tok > 0) total_tok else in_tok + out_tok,
         .cache_read = cache_read,
-        .cache_write = 0,
+        .cache_write = cache_write,
     } };
     return usage_ev;
 }
 
-fn onFailed(self: anytype) !?providers.Event {
+fn onFailed(self: anytype, ar: std.mem.Allocator, data: []const u8) !?providers.Event {
+    const FailedEv = struct { response: ?struct { @"error": ?ErrorObj = null } = null };
+    const parsed = std.json.parseFromSlice(FailedEv, ar, data, json_opts) catch null;
+    const code = if (parsed) |value| if (value.value.response) |response| if (response.@"error") |err| err.code orelse err.message else null else null else null;
     self.done = true;
     self.pending = .{ .stop = .{ .reason = .err } };
-    return .{ .err = "response failed" };
+    return .{ .err = code orelse "response failed" };
 }
 
 fn onError(self: anytype, ar: std.mem.Allocator, data: []const u8) !?providers.Event {
@@ -399,7 +413,7 @@ fn onError(self: anytype, ar: std.mem.Allocator, data: []const u8) !?providers.E
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     }).value;
-    const msg = ev.message orelse if (ev.@"error") |eo| eo.message orelse "unknown error" else "unknown error";
+    const msg = if (ev.@"error") |eo| eo.code orelse eo.message orelse ev.message orelse "unknown error" else ev.message orelse "unknown error";
     self.done = true;
     self.pending = .{ .stop = .{ .reason = .err } };
     return .{ .err = msg };
@@ -425,29 +439,12 @@ fn callIdFromToolId(id: []const u8) []const u8 {
     return id;
 }
 
-fn accountId(alloc: std.mem.Allocator, token: []const u8) ![]const u8 {
-    var parts = std.mem.splitScalar(u8, token, '.');
-    _ = parts.next() orelse return error.InvalidOAuthToken;
-    const encoded = parts.next() orelse return error.InvalidOAuthToken;
-    _ = parts.next() orelse return error.InvalidOAuthToken;
-    if (parts.next() != null) return error.InvalidOAuthToken;
-    const decoder = std.base64.url_safe_no_pad.Decoder;
-    const bytes = try alloc.alloc(u8, try decoder.calcSizeForSlice(encoded));
-    try decoder.decode(bytes, encoded);
-    const Claims = struct {
-        @"https://api.openai.com/auth": struct { chatgpt_account_id: []const u8 },
-    };
-    const claims = try std.json.parseFromSlice(Claims, alloc, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-    const id = claims.value.@"https://api.openai.com/auth".chatgpt_account_id;
-    if (id.len == 0) return error.InvalidOAuthToken;
-    return id;
-}
-
 fn buildBodyImpl(alloc: std.mem.Allocator, req: providers.Request) ![]u8 {
-    return buildBodyForAuth(alloc, req, false);
+    return buildBodyForAuth(alloc, req, false, true);
 }
 
-fn buildBodyForAuth(alloc: std.mem.Allocator, req: providers.Request, is_sub: bool) ![]u8 {
+fn buildBodyForAuth(alloc: std.mem.Allocator, req: providers.Request, is_sub: bool, is_openai: bool) ![]u8 {
+    _ = is_openai;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -481,30 +478,16 @@ fn buildBodyForAuth(alloc: std.mem.Allocator, req: providers.Request, is_sub: bo
     if (!is_sub) {
         try js.objectField("max_output_tokens");
         try js.write(req.opts.max_out orelse default_max_output_tokens);
-    } else {
-        try js.objectField("instructions");
-        var instructions: std.Io.Writer.Allocating = .init(ar);
-        for (req.msgs) |msg| {
-            if (msg.role != .system) continue;
-            for (msg.parts) |part| switch (part) {
-                .text => |text| {
-                    if (instructions.written().len > 0) try instructions.writer.writeByte('\n');
-                    try instructions.writer.writeAll(text);
-                },
-                else => return error.UnsupportedPartType,
-            };
-        }
-        try js.write(if (instructions.written().len > 0) instructions.written() else "You are a helpful assistant.");
     }
 
-    if (req.opts.temp) |temp| {
+    if (!is_sub) if (req.opts.temp) |temp| {
         try js.objectField("temperature");
         try js.write(temp);
-    }
-    if (req.opts.top_p) |top_p| {
+    };
+    if (!is_sub) if (req.opts.top_p) |top_p| {
         try js.objectField("top_p");
         try js.write(top_p);
-    }
+    };
 
     {
         const effort = req.opts.reasoningEffort();
@@ -526,7 +509,22 @@ fn buildBodyForAuth(alloc: std.mem.Allocator, req: providers.Request, is_sub: bo
 
     try js.objectField("input");
     if (is_sub) {
+        var instructions: std.Io.Writer.Allocating = .init(ar);
+        for (req.msgs) |msg| {
+            if (msg.role != .system) continue;
+            for (msg.parts) |part| switch (part) {
+                .text => |text| {
+                    if (instructions.written().len > 0) try instructions.writer.writeByte('\n');
+                    try instructions.writer.writeAll(text);
+                },
+                else => return error.UnsupportedPartType,
+            };
+        }
+        const instruction_text = if (instructions.written().len > 0) instructions.written() else "You are a helpful assistant.";
+        const instruction_parts = [_]providers.Part{.{ .text = instruction_text }};
+
         try js.beginArray();
+        try writeTextInput(ar, &js, "developer", &instruction_parts);
         for (req.msgs) |msg| switch (msg.role) {
             .system => {},
             .user => try writeTextInput(ar, &js, "user", msg.parts),
@@ -834,7 +832,7 @@ test "parseSseData completed emits usage and pending stop done" {
     var stream = testStream();
     defer stream.arena.deinit();
     const ev = try testParse(&stream,
-        \\{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14,"input_tokens_details":{"cached_tokens":3}}}}
+        \\{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}}
     );
     const usage = switch (ev orelse return error.TestUnexpectedResult) {
         .usage => |got| got,
@@ -844,18 +842,19 @@ test "parseSseData completed emits usage and pending stop done" {
         .stop => |stop| stop,
         else => return error.TestUnexpectedResult,
     };
-    const snap = try std.fmt.allocPrint(testing.allocator, "usage={d}|{d}|{d}|{d}\npending={s}\ndone={any}\n", .{
+    const snap = try std.fmt.allocPrint(testing.allocator, "usage={d}|{d}|{d}|{d}|{d}\npending={s}\ndone={any}\n", .{
         usage.in_tok,
         usage.out_tok,
         usage.tot_tok,
         usage.cache_read,
+        usage.cache_write,
         @tagName(pending.reason),
         stream.done,
     });
     defer testing.allocator.free(snap);
     try oh.snap(@src(),
         \\[]u8
-        \\  "usage=10|4|14|3
+        \\  "usage=10|4|14|3|2
         \\pending=done
         \\done=true
         \\"
@@ -940,19 +939,20 @@ test "callIdFromToolId strips item suffix" {
     try testing.expectEqualStrings("call-2", callIdFromToolId("call-2"));
 }
 
-test "ChatGPT OAuth body uses instructions without API token limits" {
+test "ChatGPT OAuth puts instructions in developer input and sends per-session cache key" {
     const body = try Cfg.buildBody(testing.allocator, .{
-        .model = "gpt-5.4",
+        .model = "gpt-6-luna",
+        .prompt_cache_key = "session-id",
         .msgs = &.{
             .{ .role = .system, .parts = &.{.{ .text = "rules" }} },
             .{ .role = .user, .parts = &.{.{ .text = "hi" }} },
         },
-        .opts = .{ .thinking = .off, .max_out = 123 },
+        .opts = .{ .thinking = .low, .max_out = 123 },
     }, true);
     defer testing.allocator.free(body);
     try expectSnap(@src(), body,
         \\[]u8
-        \\  "{"model":"gpt-5.4","stream":true,"include":["reasoning.encrypted_content"],"store":false,"instructions":"rules","reasoning":{"effort":"none","summary":"auto"},"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"
+        \\  "{"model":"gpt-6-luna","stream":true,"include":["reasoning.encrypted_content"],"store":false,"prompt_cache_key":"session-id","reasoning":{"effort":"low","summary":"auto"},"input":[{"role":"developer","content":[{"type":"input_text","text":"rules"}]},{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"
     );
 }
 
@@ -967,24 +967,6 @@ test "buildBody sends user image input as a data URL" {
     }, false);
     defer testing.allocator.free(body);
     try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,/9j/\"") != null);
-}
-
-test "ChatGPT OAuth requires an account claim" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const claims =
-        \\{"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}}
-    ;
-    const encoder = std.base64.url_safe_no_pad.Encoder;
-    const encoded = try alloc.alloc(u8, encoder.calcSize(claims.len));
-    _ = encoder.encode(encoded, claims);
-    const token = try std.fmt.allocPrint(alloc, "header.{s}.signature", .{encoded});
-    try expectSnap(@src(), try alloc.dupe(u8, try accountId(alloc, token)),
-        \\[]u8
-        \\  "test-account"
-    );
-    try testing.expectError(error.InvalidOAuthToken, accountId(alloc, "invalid"));
 }
 
 test "buildBody minimal request has model stream and input" {
@@ -1057,10 +1039,7 @@ test "thinking levels reach API and OAuth requests without collapsing levels" {
             const reasoning = try std.json.Stringify.valueAlloc(testing.allocator, parsed.value.object.get("reasoning").?, .{});
             defer testing.allocator.free(reasoning);
             try @import("../../test/helpers.zig").expectSnapText(@src(), comptime std.fmt.comptimePrint("{{\"effort\":\"{s}\",\"summary\":\"auto\"}}", .{case.effort}), reasoning);
-            const sent_prompt = if (is_sub)
-                parsed.value.object.get("instructions").?.string
-            else
-                parsed.value.object.get("input").?.array.items[0].object.get("content").?.array.items[0].object.get("text").?.string;
+            const sent_prompt = parsed.value.object.get("input").?.array.items[0].object.get("content").?.array.items[0].object.get("text").?.string;
             try @import("../../test/helpers.zig").expectSnapText(@src(), comptime std.fmt.comptimePrint(
                 "\n\nRuntime identity: model=gpt-5.4; harness=pz; thinking={s}.\n\nProject rules",
                 .{if (case.level == .off) "off" else case.effort},

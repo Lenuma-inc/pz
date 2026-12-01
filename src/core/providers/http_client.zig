@@ -141,15 +141,35 @@ pub fn refreshAuth(
     const old = auth.auth.oauth;
 
     if (auth_mod.refreshOAuthForProviderWithHooks(ar, tag, old, .{ .ca_file = ca_file })) |new_oauth| {
+        errdefer {
+            ar.free(new_oauth.access);
+            ar.free(new_oauth.refresh);
+            if (new_oauth.client_id.len > 0) ar.free(@constCast(new_oauth.client_id));
+            if (new_oauth.id_token.len > 0) ar.free(@constCast(new_oauth.id_token));
+            if (new_oauth.subject.len > 0) ar.free(@constCast(new_oauth.subject));
+            if (new_oauth.scopes.len > 0) ar.free(@constCast(new_oauth.scopes));
+        }
         const auth_ar = auth.arena.allocator();
         const new_access = try auth_ar.dupe(u8, new_oauth.access);
         const new_refresh = try auth_ar.dupe(u8, new_oauth.refresh);
+        const client_id = if (new_oauth.client_id.len > 0) try auth_ar.dupe(u8, new_oauth.client_id) else "";
+        const id_token = if (new_oauth.id_token.len > 0) try auth_ar.dupe(u8, new_oauth.id_token) else "";
+        const subject = if (new_oauth.subject.len > 0) try auth_ar.dupe(u8, new_oauth.subject) else "";
+        const scopes = if (new_oauth.scopes.len > 0) try auth_ar.dupe(u8, new_oauth.scopes) else "";
         ar.free(new_oauth.access);
         ar.free(new_oauth.refresh);
+        if (new_oauth.client_id.len > 0) ar.free(@constCast(new_oauth.client_id));
+        if (new_oauth.id_token.len > 0) ar.free(@constCast(new_oauth.id_token));
+        if (new_oauth.subject.len > 0) ar.free(@constCast(new_oauth.subject));
+        if (new_oauth.scopes.len > 0) ar.free(@constCast(new_oauth.scopes));
         auth.auth = .{ .oauth = .{
             .access = new_access,
             .refresh = new_refresh,
             .expires = new_oauth.expires,
+            .client_id = client_id,
+            .id_token = id_token,
+            .subject = subject,
+            .scopes = scopes,
         } };
         return;
     } else |_| {}
@@ -274,7 +294,7 @@ pub fn retryLoop(
 ) !void {
     // Proactive refresh: check token expiry before first attempt
     try tryProactiveRefresh(alloc, auth, tag, ca_file, ar);
-    try appendSessionIdHeader(ar, hdrs, session_id);
+    try appendSessionAffinityHeaders(ar, hdrs, tag, auth, session_id);
 
     var attempt: u32 = 0;
     var did_refresh = false;
@@ -313,14 +333,17 @@ pub fn retryLoop(
                 stream.req.deinit();
                 request_live = false;
                 hdrs.* = try rebuildHdrs(auth, ar);
-                try appendSessionIdHeader(ar, hdrs, session_id);
+                try appendSessionAffinityHeaders(ar, hdrs, tag, auth, session_id);
                 continue;
             } else |_| {
                 return error.RefreshFailed;
             }
         }
 
-        const retryable = status_int == 429 or (status_int >= 500 and status_int < 600);
+        // ChatGPT plan-sharing 429s carry a non-retryable app/plan usage limit.
+        // Retrying them can consume the configured app allowance without helping.
+        const chatgpt_oauth = tag == .openai and auth.auth == .oauth;
+        const retryable = (status_int == 429 and !chatgpt_oauth) or (status_int >= 500 and status_int < 600);
         if (!retryable or attempt >= max_retries) break;
 
         try drainResponse(stream, ar);
@@ -335,25 +358,17 @@ pub fn retryLoop(
     }
 }
 
-fn appendSessionIdHeader(
+fn appendSessionAffinityHeaders(
     alloc: std.mem.Allocator,
     headers: *std.ArrayListUnmanaged(std.http.Header),
+    tag: auth_mod.Provider,
+    auth: *const auth_mod.Result,
     session_id: ?[]const u8,
 ) !void {
-    if (session_id) |id| try headers.append(alloc, .{ .name = "session-id", .value = id });
-}
-
-test "session id header is added only when provided" {
-    var headers = std.ArrayListUnmanaged(std.http.Header).empty;
-    defer headers.deinit(std.testing.allocator);
-
-    try appendSessionIdHeader(std.testing.allocator, &headers, "sid-1");
-    try std.testing.expectEqual(@as(usize, 1), headers.items.len);
-    try std.testing.expectEqualStrings("session-id", headers.items[0].name);
-    try std.testing.expectEqualStrings("sid-1", headers.items[0].value);
-
-    try appendSessionIdHeader(std.testing.allocator, &headers, null);
-    try std.testing.expectEqual(@as(usize, 1), headers.items.len);
+    if (tag != .openai or auth.auth != .oauth) return;
+    const id = session_id orelse return;
+    try headers.append(alloc, .{ .name = "session-id", .value = id });
+    try headers.append(alloc, .{ .name = "x-client-request-id", .value = id });
 }
 
 pub fn drainResponse(stream: anytype, ar: std.mem.Allocator) error{OutOfMemory}!void {
@@ -477,7 +492,9 @@ fn processSseLine(self: anytype, raw: []const u8) anyerror!?providers.Event {
 /// Handles escaped quotes in the message value by scanning for the
 /// closing unescaped `"`.
 pub fn extractJsonErrMsg(body: []const u8) ?[]const u8 {
-    const needle = "\"message\":\"";
+    const code_needle = "\"code\":\"";
+    const message_needle = "\"message\":\"";
+    const needle = if (std.mem.indexOf(u8, body, code_needle) != null) code_needle else message_needle;
     const start = (std.mem.indexOf(u8, body, needle) orelse return null) + needle.len;
     // Scan for unescaped closing quote
     var i: usize = start;
@@ -612,20 +629,15 @@ pub fn SseClient(comptime Cfg: type) type {
             }
             const body = try Cfg.buildBody(ar, wire_req, is_oauth);
             const uri = if (self.endpoint) |endpoint| try std.Uri.parse(endpoint) else Cfg.apiUri(is_oauth);
-            var session_id: ?[]const u8 = null;
-            if (comptime Cfg.provider_tag == auth_mod.Provider.openai) {
-                if (is_oauth) session_id = req.prompt_cache_key;
-            }
             if (comptime Cfg.provider_tag == auth_mod.Provider.openai) {
                 const debug = std.c.getenv("PZ_OPENAI_DEBUG") orelse null;
                 if (debug) |value| {
                     if (std.mem.eql(u8, std.mem.span(value), "1")) {
-                        std.debug.print("[pz openai request] auth={s} endpoint=https://{s}{s} session_id_header={s} body={s}\n", .{
+                        std.debug.print("[pz openai request] auth={s} endpoint=https://{s}{s} prompt_cache_key={s}\n", .{
                             if (is_oauth) "oauth" else "api_key",
-                            if (is_oauth) "chatgpt.com" else "api.openai.com",
-                            if (is_oauth) "/backend-api/codex/responses" else "/v1/responses",
-                            if (session_id != null) "present" else "absent",
-                            body,
+                            "api.openai.com",
+                            "/v1/responses",
+                            if (req.prompt_cache_key != null and Cfg.includesPromptCacheKey(req.model)) "present" else "absent",
                         });
                     }
                 }
@@ -633,7 +645,7 @@ pub fn SseClient(comptime Cfg: type) type {
             var hdrs = try Cfg.buildAuthHeaders(&self.auth, ar);
 
             var slp = RealSleeper{ .el = self.el };
-            try runCancelable(self.cancel, retryLoop, .{ stream, &self.http, uri, body, &hdrs, &self.auth, self.alloc, Cfg.provider_tag, self.ca_file, ar, &slp, @as(*const fn (*auth_mod.Result, std.mem.Allocator) anyerror!std.ArrayListUnmanaged(std.http.Header), Cfg.buildAuthHeaders), session_id, self.cancel, @as(std.http.Client.Request.RedirectBehavior, if (self.endpoint != null) .unhandled else @enumFromInt(3)) });
+            try runCancelable(self.cancel, retryLoop, .{ stream, &self.http, uri, body, &hdrs, &self.auth, self.alloc, Cfg.provider_tag, self.ca_file, ar, &slp, @as(*const fn (*auth_mod.Result, std.mem.Allocator) anyerror!std.ArrayListUnmanaged(std.http.Header), Cfg.buildAuthHeaders), req.prompt_cache_key, self.cancel, @as(std.http.Client.Request.RedirectBehavior, if (self.endpoint != null) .unhandled else @enumFromInt(3)) });
             errdefer stream.req.deinit();
 
             stream.limits = if (self.endpoint != null) null else try @import("limits.zig").parse(Cfg.provider_tag, stream.response.?.head.bytes);
