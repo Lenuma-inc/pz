@@ -332,9 +332,17 @@ pub const Panels = struct {
 
     fn renderPluginFooter(self: *const Panels, manager: *@import("../../core/plugins.zig").Manager, frm: *frame.Frame, rect: Rect) !bool {
         var quota_buf: [256]u8 = undefined;
-        const limits_text = try quota.formatForModel(self.limits, self.model.items, &quota_buf);
+        const provider_limits = try quota.formatForModel(self.limits, self.model.items, &quota_buf);
         var codex_buf: [96]u8 = undefined;
         const codex_text = if (self.codex_quota) |value| try quota.formatCodexLeft(value, &codex_buf) else null;
+        var combined_buf: [384]u8 = undefined;
+        const limits_text = if (codex_text) |text|
+            if (self.limits == null or self.limits.?.unavailable != null)
+                text
+            else
+                try std.fmt.bufPrint(&combined_buf, "{s} | {s}", .{ text, provider_limits })
+        else
+            provider_limits;
         const raw = try manager.footer(self.alloc, .{
             .width = rect.w, .height = @min(rect.h, 2),
             .model = self.model.items, .provider = self.provider.items,

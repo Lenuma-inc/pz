@@ -190,17 +190,6 @@ const NativeProviderRuntime = union(NativeProviderKind) {
         }
     }
 
-    fn expiredOAuthProvider(self: *NativeProviderRuntime) ?core.providers.auth.Provider {
-        switch (self.*) {
-            inline else => |*client, tag| {
-                if (comptime tag != .compatible) {
-                    if (client.auth.auth == .oauth and core.time.milliTimestamp() >= client.auth.auth.oauth.expires) return if (tag == .openai) .openai else .openrouter;
-                }
-            },
-        }
-        return null;
-    }
-
     fn reloadAuth(self: *NativeProviderRuntime, alloc: std.mem.Allocator, hooks: core.providers.auth.Hooks) !void {
         if (self.* == .compatible) {
             var next = try core.providers.compatible.initClient(alloc, self.compatible.compatible_name.?, hooks);
@@ -2464,7 +2453,6 @@ fn execWithIoTuiHooks(
     const reader = if (in) |r| r else &stdin_reader.interface;
 
     // Init provider
-    var needs_login: ?NativeProviderKind = null;
     if (run_cmd.cfg.provider_cmd) |provider_cmd| {
         try provider_rt.init(alloc, run_cmd.io, provider_cmd);
         has_provider_rt = true;
@@ -2477,9 +2465,6 @@ fn execWithIoTuiHooks(
                 if (el) |*e| native_rt.setEventLoop(e);
                 provider = native_rt.providerPtr();
             } else |err| {
-                if (err == error.AuthNotFound and run_cmd.mode == .tui) {
-                    needs_login = native_kind;
-                }
                 missing_provider.msg = missingProviderMsgForInitErr(native_kind, err);
                 provider = &missing_provider.provider;
             }
@@ -2607,7 +2592,6 @@ fn execWithIoTuiHooks(
                 hooks,
                 live_hooks,
                 if (has_native_rt) &native_rt else null,
-                needs_login,
             ),
             .rpc => try runRpc(
                 alloc,
@@ -2950,7 +2934,6 @@ fn runTui(
     audit_hooks: AuditHooks,
     tui_hooks: TuiHooks,
     native_rt: ?*NativeProviderRuntime,
-    needs_login: ?NativeProviderKind,
 ) !void {
     const home = run_cmd.home;
     var ctl_audit = RuntimeCtlAudit{ .hooks = audit_hooks };
@@ -3189,54 +3172,8 @@ fn runTui(
     try ui.draw(out);
     try maybeShowVersionUpdate(alloc, &ui, &ver_check, &ver_notice_done, out);
 
-    // Auto-login: start OAuth flow on startup if auth is missing or expired.
-    // Skip when using --provider-cmd (tests) or --no-config (no real auth expected).
-    if (run_cmd.cfg.provider_cmd == null) {
-        const login_prov: ?core.providers.auth.Provider = if (native_rt) |nrt|
-            nrt.expiredOAuthProvider()
-        else if (needs_login != null) .openai else null;
-
-        if (login_prov) |prov| {
-            try ui.tr.infoText("starting login...");
-            ui.tr.scrollToBottom();
-            try ui.draw(out);
-            var login_buf: [4096]u8 = undefined;
-            var login_writer: std.Io.Writer = .fixed(&login_buf);
-            const logged_in = runLoginFlow(alloc, &login_writer, .{
-                .prov = prov,
-                .prov_name = core.providers.auth.providerName(prov),
-                .key = "",
-            }, audit_hooks.auth()) catch |err| failed: {
-                const em = try report.fromName(alloc, @errorName(err));
-                defer alloc.free(em);
-                try ui.tr.infoText(em);
-                break :failed false;
-            };
-            const login_out = login_writer.buffered();
-            if (login_out.len > 0) {
-                try infoTextSafe(alloc, &ui, login_out);
-            }
-            if (logged_in) {
-                const refreshed = try availableModels(alloc, audit_hooks.auth(), false);
-                available.deinit(alloc);
-                available = refreshed;
-                lazy_catalog.loaded = true;
-                lazy_catalog.limits_loaded = false;
-                for (available.warnings.items) |warning| try ui.tr.infoText(warning);
-                try mergeContextWindows(metadata_alloc, &context_windows, &available, &run_cmd.cfg.context_windows);
-                if (cfg_models == null) models_list = available.items();
-                if (tui_hooks.native) |router| {
-                    if (model.len > 0) {
-                        try router.prepare(model);
-                        try router.slot.reloadAuth(alloc, audit_hooks.auth());
-                        tctx.skip_prompt_guard = router.slot.isSub();
-                        ui.panels.is_sub = router.slot.isSub();
-                    }
-                }
-            }
-            try ui.draw(out);
-        }
-    }
+    // Provider requests refresh expired OAuth tokens. Only an explicit login
+    // command opens the browser, including when using the Codex quota footer.
 
     if (run_cmd.prompt) |prompt| {
         var init_cmd_writer = std.Io.Writer.Allocating.init(alloc);
@@ -5930,7 +5867,7 @@ fn handleSlashCommand(
                 try out.writeAll(switch (err) {
                     error.CodexNotInstalled => "Codex quota unavailable: codex was not found in PATH.\n",
                     error.CodexQuotaTimeout => "Codex quota unavailable: the App Server did not respond in time.\n",
-                    else => "Codex quota unavailable. Check codex login status and try again.\n",
+                    else => "Codex App Server did not return quota data.\n",
                 });
                 return .handled;
             };
@@ -10964,7 +10901,6 @@ test "runtime tui overflow retries once with injected live stdin" {
             .stop_after_completions = 1,
             .submit_text = "ping",
         },
-        null,
         null,
     );
 

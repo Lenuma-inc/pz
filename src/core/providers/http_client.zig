@@ -390,6 +390,18 @@ pub fn formatErrBody(
     extractMsg: ?*const fn ([]const u8) ?[]const u8,
 ) !void {
     stream.err_mode = true;
+    const request_id = blk: {
+        var headers = std.http.HeaderIterator.init(stream.response.?.head.bytes);
+        while (headers.next()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, "x-request-id")) continue;
+            if (header.value.len == 0 or header.value.len > 128) break;
+            for (header.value) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') break :blk null;
+            }
+            break :blk try ar.dupe(u8, header.value);
+        }
+        break :blk null;
+    };
     var decomp: std.http.Decompress = undefined;
     var decomp_buf: [std.compress.flate.max_window_len]u8 = undefined;
     const rdr = stream.response.?.readerDecompressing(
@@ -403,7 +415,10 @@ pub fn formatErrBody(
     const safe_body = sanitizeUtf8(ar, err_body) catch "unknown error";
     const msg = if (extractMsg) |f| (f(safe_body) orelse safe_body) else safe_body;
     const redacted = audit.redactTextAlloc(ar, msg, .@"pub") catch "unknown error";
-    stream.err_text = try std.fmt.allocPrint(ar, "{d} {s}", .{ status_int, redacted });
+    stream.err_text = if (request_id) |id|
+        try std.fmt.allocPrint(ar, "{d} {s}\nRequest ID: {s}", .{ status_int, redacted, id })
+    else
+        try std.fmt.allocPrint(ar, "{d} {s}", .{ status_int, redacted });
 }
 
 // ── SSE next() implementation ──────────────────────────────────────────
