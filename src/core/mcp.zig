@@ -212,6 +212,23 @@ const Client = struct {
     }
 };
 
+/// A fixed local JSON-RPC worker using the same bounded pipe transport as MCP.
+pub const LocalWorker = struct {
+    client: Client,
+
+    pub fn start(alloc: std.mem.Allocator, argv: []const []const u8) !LocalWorker {
+        return .{ .client = try Client.init(alloc, .{ .command = argv[0], .args = argv[1..], .timeout_ms = 10000 }) };
+    }
+
+    pub fn deinit(self: *LocalWorker) void {
+        self.client.deinit();
+    }
+
+    pub fn request(self: *LocalWorker, params: anytype, cancel: ?*tools.CancelSrc) !std.json.Parsed(std.json.Value) {
+        return self.client.request("execute", params, cancel);
+    }
+};
+
 fn nonblock(fd: std.posix.fd_t) !void {
     const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
     if (std.posix.errno(flags) != .SUCCESS) return error.McpIo;

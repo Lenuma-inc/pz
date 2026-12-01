@@ -12,6 +12,7 @@ const c = struct {
     extern fn pz_js_load(p: *pz_js, source: [*:0]const u8, len: usize, filename: [*:0]const u8) c_int;
     extern fn pz_js_call(p: *pz_js, request: [*]const u8, len: usize) ?[*:0]u8;
     extern fn pz_js_run_script(p: *pz_js, source: [*:0]const u8, len: usize, ctx: *anyopaque, host_call: ScriptCall, host_cancel: ScriptCancel) ?[*:0]u8;
+    extern fn pz_js_cell(p: *pz_js, source: [*:0]const u8, len: usize, ctx: *anyopaque, host_cancel: ScriptCancel) ?[*:0]u8;
     extern fn pz_js_error(p: *pz_js) [*:0]const u8;
     extern fn pz_js_free_string(s: [*:0]u8) void;
 };
@@ -72,6 +73,34 @@ pub fn runScript(alloc: std.mem.Allocator, code: []const u8, ctx: *anyopaque, ca
     defer parsed.deinit();
     return .{ .output = try alloc.dupe(u8, parsed.value.output), .isError = parsed.value.isError };
 }
+
+pub const EvalKernel = struct {
+    runtime: *c.pz_js,
+    const CancelContext = struct { source: ?*tools.CancelSrc };
+
+    pub fn init() !EvalKernel {
+        return .{ .runtime = c.pz_js_create() orelse return error.OutOfMemory };
+    }
+
+    pub fn deinit(self: *EvalKernel) void {
+        c.pz_js_destroy(self.runtime);
+    }
+
+    pub fn run(self: *EvalKernel, alloc: std.mem.Allocator, code: []const u8, cancel: ?*tools.CancelSrc) !ScriptResult {
+        const terminated = try alloc.dupeZ(u8, code);
+        defer alloc.free(terminated);
+        var context: CancelContext = .{ .source = cancel };
+        const raw = c.pz_js_cell(self.runtime, terminated.ptr, code.len, &context, isCanceled) orelse
+            return .{ .output = try alloc.dupe(u8, std.mem.span(c.pz_js_error(self.runtime))), .isError = true };
+        defer c.pz_js_free_string(raw);
+        return .{ .output = try alloc.dupe(u8, std.mem.span(raw)), .isError = false };
+    }
+
+    fn isCanceled(ptr: *anyopaque) callconv(.c) c_int {
+        const context: *const CancelContext = @ptrCast(@alignCast(ptr));
+        return if (context.source) |source| @intFromBool(source.isCanceled()) else 0;
+    }
+};
 
 pub const max_tools = 64;
 const max_bytes = 1024 * 1024;

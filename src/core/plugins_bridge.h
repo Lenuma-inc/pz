@@ -11,6 +11,7 @@ typedef const char *(*pz_js_host_call)(void *opaque, const char *input, size_t l
 typedef int (*pz_js_host_cancel)(void *opaque);
 char *pz_js_run_script(pz_js *p, const char *source, size_t len, void *opaque,
                        pz_js_host_call host_call, pz_js_host_cancel host_cancel);
+char *pz_js_cell(pz_js *p, const char *source, size_t len, void *opaque, pz_js_host_cancel host_cancel);
 const char *pz_js_error(pz_js *p);
 void pz_js_free_string(char *s);
 #endif

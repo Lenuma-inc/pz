@@ -417,6 +417,42 @@ anchor is stale, re-read the range and retry with fresh anchors. Substring
 edits still accept `old` and `new`.
 
 
+### Structural search and exploration checkpoints
+
+Find `ast_grep` and `ast_edit` through `xdev`. Both require `ast-grep` on
+PATH and work on one explicit file at a time. Pass the language and an AST
+pattern. For an edit, also pass the replacement. Review the before and after
+fragments, then repeat the request with its `preview_id` to apply through the
+normal approval path. The preview becomes stale if the source or result changes.
+
+Within one user turn, use `checkpoint` with a goal, do the exploration, then
+call `rewind` with a concise findings report. Subsequent model requests use
+the report in place of that exploration. Original session events and any
+workspace changes are retained. A new user message closes the active range.
+
+
+### Persistent eval, debugging, and LSP feedback
+
+Through `xdev`, `eval` runs JavaScript in QuickJS or Python in an isolated
+Linux worker. Cells keep variables within the running session, and
+`reset: true` clears the selected kernel. Python needs `python3` and
+`bubblewrap`, and uses the normal approval path.
+
+`debug` starts a workspace Python file through `debugpy` or a compiled
+program through `lldb-dap` and stops at its entry point. Use `wait`, `breakpoints`, `threads`, `stack`, `scopes`,
+`variables`, and the stepping operations to drive it, then `stop` to
+close the worker. The Linux debugger mounts the workspace read-only and
+isolates networking. On Arch, install `python-debugpy` for Python or
+`lldb` for native executables. Native debugging also needs `python3`
+for the isolated DAP transport.
+
+The LSP tool can show type definitions, document highlights, symbol
+source by exact name, and code action titles. Language servers start on
+the first explicit LSP query for a matching file. Edits report new or
+changed diagnostics from running servers. Ask LSP for `diagnostics` to
+see the full current list.
+
+
 ## JavaScript plugins
 
 pz embeds QuickJS-ng for explicitly configured JavaScript plugins. No Node,

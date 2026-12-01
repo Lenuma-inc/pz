@@ -164,7 +164,7 @@ pub fn validate(value: std.json.Value) !void {
 }
 
 pub const Args = struct {
-    operation: enum { diagnostics, goToDefinition, findReferences, hover, documentSymbol, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, outgoingCalls },
+    operation: enum { diagnostics, goToDefinition, typeDefinition, documentHighlight, findReferences, hover, documentSymbol, symbolSource, codeActions, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, outgoingCalls },
     filePath: []const u8,
     line: u32 = 1,
     character: u32 = 1,
@@ -475,13 +475,20 @@ pub const Manager = struct {
         return &self.clients.items[self.clients.items.len - 1];
     }
 
-    pub fn touchFile(self: *Manager, path: []const u8) void {
+    fn startForFile(self: *Manager, path: []const u8) void {
         for (self.definitions.items) |def| {
             if (!supports(def, std.fs.path.extension(path))) continue;
-            const client = self.start(def) catch {
+            _ = self.start(def) catch {
                 self.unavailable[self.indexOf(def)] = true;
                 continue;
-            } orelse continue;
+            };
+        }
+    }
+
+    pub fn touchFile(self: *Manager, path: []const u8) void {
+        for (self.clients.items) |*client| {
+            const def = client.def;
+            if (!supports(def, std.fs.path.extension(path))) continue;
             if (client.closed) continue;
             const uri = pathUriAlloc(self.alloc, path) catch continue;
             defer self.alloc.free(uri);
@@ -543,7 +550,7 @@ pub const Manager = struct {
             if (i > 0) try out.writer.writeByte('\n');
             const client = self.clientFor(def);
             const installed = commandAvailable(def.command);
-            try out.writer.print("{s} — {s}", .{ def.name, if (client != null and client.?.closed) "failed" else if (client != null) "running" else if (self.unavailable[i] and installed) "failed to start" else if (self.unavailable[i]) "not installed" else if (installed) "installed; starts on matching file" else "not installed" });
+            try out.writer.print("{s} — {s}", .{ def.name, if (client != null and client.?.closed) "failed" else if (client != null) "running" else if (self.unavailable[i] and installed) "failed to start" else if (self.unavailable[i]) "not installed" else if (installed) "installed; starts on first LSP query" else "not installed" });
         }
         return try self.alloc.dupe(u8, out.written());
     }
@@ -571,7 +578,14 @@ pub const Manager = struct {
             const list = client.diagnostics.get(uri) orelse continue;
             for (list) |d| {
                 if (count == 30) break;
-                try out.writer.print("{s}:{d}:{d}: {s}\n", .{ client.def.name, d.line, d.character, d.message });
+                const severity = switch (d.severity) {
+                    1 => "error",
+                    2 => "warning",
+                    3 => "information",
+                    4 => "hint",
+                    else => "diagnostic",
+                };
+                try out.writer.print("{s}:{d}:{d}: {s}: {s}\n", .{ client.def.name, d.line, d.character, severity, d.message });
                 count += 1;
             }
         }
@@ -583,7 +597,9 @@ pub const Manager = struct {
         if (args.line == 0 or args.character == 0) return error.InvalidLspPosition;
         // Read through the same path guard as the file tools before sending content to a server.
         const text = try readFileAlloc(self.alloc, args.filePath);
-        self.alloc.free(text);
+        defer self.alloc.free(text);
+        if (args.operation == .symbolSource and args.query.len == 0) return error.InvalidLspSymbol;
+        self.startForFile(args.filePath);
         self.touchFile(args.filePath);
         if (args.operation == .diagnostics) {
             var available = false;
@@ -605,9 +621,16 @@ pub const Manager = struct {
             const params = .{ .textDocument = .{ .uri = uri }, .position = .{ .line = args.line - 1, .character = args.character - 1 } };
             const response = switch (args.operation) {
                 .goToDefinition => try client.request(self.alloc, "textDocument/definition", params),
+                .typeDefinition => try client.request(self.alloc, "textDocument/typeDefinition", params),
+                .documentHighlight => try client.request(self.alloc, "textDocument/documentHighlight", params),
+                .codeActions => try client.request(self.alloc, "textDocument/codeAction", .{
+                    .textDocument = params.textDocument,
+                    .range = .{ .start = params.position, .end = params.position },
+                    .context = .{ .diagnostics = [0]u8{} },
+                }),
                 .findReferences => try client.request(self.alloc, "textDocument/references", .{ .textDocument = params.textDocument, .position = params.position, .context = .{ .includeDeclaration = true } }),
                 .hover => try client.request(self.alloc, "textDocument/hover", params),
-                .documentSymbol => try client.request(self.alloc, "textDocument/documentSymbol", .{ .textDocument = params.textDocument }),
+                .documentSymbol, .symbolSource => try client.request(self.alloc, "textDocument/documentSymbol", .{ .textDocument = params.textDocument }),
                 .workspaceSymbol => try client.request(self.alloc, "workspace/symbol", .{ .query = args.query }),
                 .goToImplementation => try client.request(self.alloc, "textDocument/implementation", params),
                 .prepareCallHierarchy, .incomingCalls, .outgoingCalls => try client.request(self.alloc, "textDocument/prepareCallHierarchy", params),
@@ -628,7 +651,11 @@ pub const Manager = struct {
             try out.writer.print("{s}:\n", .{client.def.name});
             const before = out.written().len;
             var remaining: usize = 40;
-            try formatResult(&out.writer, result, args.filePath, self.root_uri, &remaining, 0);
+            switch (args.operation) {
+                .symbolSource => try formatSymbolSource(&out.writer, result, args.query, text, args.filePath, &remaining, 0),
+                .codeActions => try formatCodeActions(&out.writer, result),
+                else => try formatResult(&out.writer, result, args.filePath, self.root_uri, &remaining, 0),
+            }
             if (remaining == 0) try out.writer.writeAll("… result limit reached; narrow the query.\n");
             if (out.written().len == before) try out.writer.writeAll("No results.\n");
         }
@@ -658,6 +685,49 @@ fn formatLocation(writer: *std.Io.Writer, uri: std.json.Value, range: std.json.V
     if (line == .integer and line.integer >= 0 and line.integer < std.math.maxInt(i64)) {
         try writer.print(":{d}", .{line.integer + 1});
         if (character == .integer and character.integer >= 0 and character.integer < std.math.maxInt(i64)) try writer.print(":{d}", .{character.integer + 1});
+    }
+}
+
+fn formatCodeActions(writer: *std.Io.Writer, actions: std.json.Value) !void {
+    if (actions != .array) return;
+    for (actions.array.items[0..@min(actions.array.items.len, 20)]) |action| {
+        const title = field(action, "title");
+        if (title != .string) continue;
+        const kind = field(action, "kind");
+        try writer.print("{s}: {s}\n", .{ if (kind == .string) kind.string else "action", title.string });
+    }
+}
+
+fn formatSymbolSource(writer: *std.Io.Writer, symbols: std.json.Value, name: []const u8, source: []const u8, path: []const u8, remaining: *usize, depth: usize) anyerror!void {
+    if (symbols != .array or depth > 12) return;
+    remaining.* = @min(remaining.*, 4);
+    const shared = @import("tools/shared.zig");
+    for (symbols.array.items) |symbol| {
+        if (remaining.* == 0) return;
+        const symbol_name = field(symbol, "name");
+        const range = field(symbol, "range");
+        if (symbol_name == .string and std.mem.eql(u8, symbol_name.string, name) and range == .object) {
+            const start_line = field(field(range, "start"), "line");
+            const end_line = field(field(range, "end"), "line");
+            if (start_line == .integer and end_line == .integer and start_line.integer >= 0 and end_line.integer >= start_line.integer) {
+                const first = std.math.cast(usize, start_line.integer) orelse continue;
+                const last = std.math.cast(usize, end_line.integer) orelse continue;
+                var pos: usize = 0;
+                var line: usize = 0;
+                while (line < first and pos < source.len) : (line += 1) pos = shared.lineEnd(source, pos);
+                if (pos == source.len) continue;
+                const start = pos;
+                while (line <= last and line - first < 80 and pos < source.len) : (line += 1) {
+                    const next = shared.lineEnd(source, pos);
+                    if (next - start > 4096) break;
+                    pos = next;
+                }
+                remaining.* -= 1;
+                try writer.print("{s}:{d} {s}\n{s}\n", .{ path, first + 1, name, source[start..pos] });
+                if (line <= last and pos < source.len) try writer.writeAll("… source excerpt capped; use read for more.\n");
+            }
+        }
+        try formatSymbolSource(writer, field(symbol, "children"), name, source, path, remaining, depth + 1);
     }
 }
 

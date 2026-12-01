@@ -57,6 +57,7 @@ pub const Handler = struct {
 
         const range = if (args.anchors) |anchors| try anchoredRange(full, anchors) else null;
         const old = if (range) |r| full[r.start..r.end] else args.old.?;
+        if (args.require_full_match and (range != null or !std.mem.eql(u8, full, old))) return error.StaleAnchor;
         const updated = if (range) |r|
             try std.mem.concat(self.alloc, u8, &.{ full[0..r.start], args.new, full[r.end..] })
         else if (args.all)

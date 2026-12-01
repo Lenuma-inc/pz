@@ -56,6 +56,196 @@ pub const mask_all: u16 =
     mask_skill |
     mask_web | mask_patch | mask_todo | mask_github | mask_swarm | mask_ffmpeg;
 
+const local_worker_script =
+    \\import ast, contextlib, io, json, select, subprocess, sys, time
+    \\
+    \\wire = sys.stdout
+    \\namespace = {"__name__": "__cell__"}
+    \\adapter = None
+    \\seq = 0
+    \\events = []
+    \\responses = {}
+    \\
+    \\class Output(io.TextIOBase):
+    \\    def __init__(self):
+    \\        self.parts = []
+    \\        self.remaining = 8192
+    \\
+    \\    def write(self, value):
+    \\        part = value[:self.remaining]
+    \\        if part:
+    \\            self.parts.append(part)
+    \\            self.remaining -= len(part)
+    \\        return len(value)
+    \\
+    \\def cell(code):
+    \\    output = Output()
+    \\    failed = False
+    \\    try:
+    \\        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+    \\            tree = ast.parse(code, mode="exec")
+    \\            last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+    \\            exec(compile(tree, "<eval>", "exec"), namespace)
+    \\            if last is not None:
+    \\                value = eval(compile(ast.Expression(last.value), "<eval>", "eval"), namespace)
+    \\                if value is not None:
+    \\                    print(repr(value))
+    \\    except BaseException as exc:
+    \\        output.write(f"{type(exc).__name__}: {exc}")
+    \\        failed = True
+    \\    return {"output": "".join(output.parts).encode("utf-8", "replace").decode(), "isError": failed}
+    \\
+    \\def frame(message):
+    \\    body = json.dumps(message, separators=(",", ":")).encode()
+    \\    data = memoryview(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    \\    while data:
+    \\        data = data[adapter.stdin.write(data):]
+    \\
+    \\def send(command, arguments):
+    \\    global seq
+    \\    seq += 1
+    \\    frame({"seq": seq, "type": "request", "command": command, "arguments": arguments})
+    \\    return seq
+    \\
+    \\def receive():
+    \\    global seq
+    \\    headers = {}
+    \\    for _ in range(16):
+    \\        line = adapter.stdout.readline(1024)
+    \\        if line in (b"\r\n", b"\n"):
+    \\            break
+    \\        if not line:
+    \\            raise RuntimeError("debugpy adapter closed; verify the selected DAP adapter is installed")
+    \\        name, _, value = line.partition(b":")
+    \\        headers[name.lower()] = value.strip()
+    \\    else:
+    \\        raise RuntimeError("invalid DAP headers")
+    \\    size = int(headers.get(b"content-length", b"0"))
+    \\    if not 0 < size <= 1024 * 1024:
+    \\        raise RuntimeError("invalid DAP response size")
+    \\    body = bytearray()
+    \\    while len(body) < size:
+    \\        part = adapter.stdout.read(size - len(body))
+    \\        if not part:
+    \\            raise RuntimeError("incomplete DAP response")
+    \\        body.extend(part)
+    \\    message = json.loads(body)
+    \\    kind = message.get("type")
+    \\    if kind == "event":
+    \\        event = message.get("event")
+    \\        if event in ("initialized", "stopped", "terminated", "exited"):
+    \\            events.append({"event": event, "body": message.get("body", {})})
+    \\            del events[:-32]
+    \\    elif kind == "response":
+    \\        responses[message["request_seq"]] = message
+    \\        if len(responses) > 32:
+    \\            raise RuntimeError("too many queued DAP replies")
+    \\    elif kind == "request":
+    \\        seq += 1
+    \\        frame({"seq": seq, "type": "response", "request_seq": message["seq"],
+    \\               "command": message["command"], "success": False,
+    \\               "message": "Client does not support adapter-initiated commands"})
+    \\
+    \\def response(request_id):
+    \\    while request_id not in responses:
+    \\        receive()
+    \\    message = responses.pop(request_id)
+    \\    if not message.get("success"):
+    \\        raise RuntimeError(message.get("message", "debug adapter rejected the request"))
+    \\    return message.get("body", {})
+    \\
+    \\def execute_debug(p):
+    \\    global adapter
+    \\    op = p["op"]
+    \\    if op == "start":
+    \\        if adapter is not None:
+    \\            raise RuntimeError("debug session already exists; stop it first")
+    \\        python = p["path"].endswith(".py")
+    \\        adapter_id = "debugpy" if python else "lldb-dap"
+    \\        command = ([sys.executable, "-I", "-m", "debugpy.adapter"] if python
+    \\                   else ["/usr/bin/lldb-dap"])
+    \\        adapter = subprocess.Popen(command, stdin=subprocess.PIPE,
+    \\                                   stdout=subprocess.PIPE, bufsize=0, stderr=subprocess.DEVNULL)
+    \\        response(send("initialize", {"adapterID": adapter_id, "clientID": "pz",
+    \\                                      "linesStartAt1": True, "columnsStartAt1": True,
+    \\                                      "pathFormat": "path", "supportsRunInTerminalRequest": False,
+    \\                                      "supportsVariablePaging": True}))
+    \\        launch = {"program": p["path"], "cwd": "/workspace", "stopOnEntry": True}
+    \\        if python:
+    \\            launch.update(console="internalConsole", redirectOutput=True,
+    \\                          justMyCode=True, subProcess=False)
+    \\        else:
+    \\            launch.update(type="lldb-dap", request="launch", name="pz",
+    \\                          disableASLR=False, sourceMap=[[p["source_root"], "/workspace"]])
+    \\        start = send("launch", launch)
+    \\        while not any(event["event"] == "initialized" for event in events):
+    \\            if start in responses and not responses[start].get("success"):
+    \\                response(start)
+    \\            receive()
+    \\        response(send("configurationDone", {}))
+    \\        response(start)
+    \\        return {"status": "launched; call wait for the entry stop"}
+    \\    if adapter is None:
+    \\        raise RuntimeError("no debug session; start a Python program first")
+    \\    if op == "wait":
+    \\        deadline = time.monotonic() + 2
+    \\        while not any(event["event"] in ("stopped", "terminated", "exited") for event in events):
+    \\            remaining = deadline - time.monotonic()
+    \\            if remaining <= 0 or not select.select([adapter.stdout], [], [], remaining)[0]:
+    \\                return {"status": "running; call wait again"}
+    \\            receive()
+    \\        result = list(events)
+    \\        events.clear()
+    \\        return result
+    \\    if op == "breakpoints":
+    \\        return response(send("setBreakpoints", {"source": {"path": p["path"]},
+    \\                             "breakpoints": [{"line": line} for line in p["lines"]]}))
+    \\    if op == "threads":
+    \\        return response(send("threads", {}))
+    \\    if op == "stack":
+    \\        return response(send("stackTrace", {"threadId": p["id"], "startFrame": 0, "levels": 16}))
+    \\    if op == "scopes":
+    \\        return response(send("scopes", {"frameId": p["id"]}))
+    \\    if op == "variables":
+    \\        return response(send("variables", {"variablesReference": p["id"], "start": 0, "count": 32}))
+    \\    command = {"continue": "continue", "next": "next", "step_in": "stepIn", "step_out": "stepOut"}[op]
+    \\    events[:] = [event for event in events if event["event"] != "stopped"]
+    \\    return response(send(command, {"threadId": p["id"]}))
+    \\
+    \\if sys.argv[1] == "python":
+    \\    import resource
+    \\    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)
+    \\
+    \\for line in sys.stdin:
+    \\    request = json.loads(line)
+    \\    try:
+    \\        if sys.argv[1] == "python":
+    \\            result = cell(request["params"]["code"])
+    \\        else:
+    \\            data = execute_debug(request["params"])
+    \\            result = {"output": json.dumps(data, ensure_ascii=True), "isError": False}
+    \\        reply = {"result": result}
+    \\    except BaseException as exc:
+    \\        reply = {"result": {"output": f"{type(exc).__name__}: {exc}", "isError": True}}
+    \\    reply.update(jsonrpc="2.0", id=request["id"])
+    \\    wire.write(json.dumps(reply, ensure_ascii=True) + "\n")
+    \\    wire.flush()
+;
+
+const eval_schema =
+    \\{"type":"object","properties":{"language":{"type":"string","enum":["javascript","python"]},"code":{"type":"string"},"reset":{"type":"boolean"}},"required":["language"],"additionalProperties":false}
+;
+const debug_schema =
+    \\{"type":"object","properties":{"op":{"type":"string","enum":["start","stop","wait","breakpoints","threads","stack","scopes","variables","continue","next","step_in","step_out"]},"path":{"type":"string"},"lines":{"type":"array","items":{"type":"integer","minimum":1}},"id":{"type":"integer","description":"Thread ID for stepping/stack, frame ID for scopes, or variablesReference for variables."}},"required":["op"],"additionalProperties":false}
+;
+
+const ast_grep_schema =
+    \\{"type":"object","properties":{"path":{"type":"string"},"language":{"type":"string"},"pattern":{"type":"string"}},"required":["path","language","pattern"],"additionalProperties":false}
+;
+const ast_edit_schema =
+    \\{"type":"object","properties":{"path":{"type":"string"},"language":{"type":"string"},"pattern":{"type":"string"},"replacement":{"type":"string"},"preview_id":{"type":"string","description":"Omit to preview. Pass the ID returned by the preview to apply."}},"required":["path","language","pattern","replacement"],"additionalProperties":false}
+;
+
 const read_params = [_]tools.Tool.Param{
     .{ .name = "path", .ty = .string, .required = true, .desc = "File path" },
     .{ .name = "from_line", .ty = .int, .required = false, .desc = "Start line (1-based)" },
@@ -283,7 +473,11 @@ pub const Runtime = struct {
     mcp: ?*@import("../mcp.zig").Manager = null,
     lsp: ?@import("../lsp.zig").Manager = null,
     plugins: ?*@import("../plugins.zig").Manager = null,
-    combined: [21 + @import("../plugins.zig").max_tools]tools.Entry = undefined,
+    eval_js: ?@import("../plugins.zig").EvalKernel = null,
+    eval_python: ?@import("../mcp.zig").LocalWorker = null,
+    debugger: ?@import("../mcp.zig").LocalWorker = null,
+    worker_sid: ?[]u8 = null,
+    combined: [27 + @import("../plugins.zig").max_tools]tools.Entry = undefined,
 
     const DispatchBind = tools.Dispatch.Bind(Runtime, dispatchRun);
 
@@ -334,9 +528,27 @@ pub const Runtime = struct {
                 .name = "lsp",
                 .kind = .lsp,
                 .dispatch = &self.dispatch,
-                .spec = .{ .kind = .lsp, .desc = "Query installed language servers: diagnostics, definitions, references, hover, symbols, implementations and call hierarchy. File paths are workspace paths; line and character are 1-based, character uses UTF-16 code units. Never installs servers.", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"diagnostics\",\"goToDefinition\",\"findReferences\",\"hover\",\"documentSymbol\",\"workspaceSymbol\",\"goToImplementation\",\"prepareCallHierarchy\",\"incomingCalls\",\"outgoingCalls\"]},\"filePath\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"character\":{\"type\":\"integer\",\"minimum\":1},\"query\":{\"type\":\"string\"}},\"required\":[\"operation\",\"filePath\"],\"additionalProperties\":false}", .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 15000, .destructive = false },
+                .spec = .{ .kind = .lsp, .desc = "Query installed language servers: diagnostics, definitions, references, highlights, symbol source, code action titles, hover and call hierarchy. File paths are workspace paths; line and character are 1-based, character uses UTF-16 code units. Never installs servers.", .params = &.{}, .schema_json = "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"diagnostics\",\"goToDefinition\",\"typeDefinition\",\"documentHighlight\",\"symbolSource\",\"codeActions\",\"findReferences\",\"hover\",\"documentSymbol\",\"workspaceSymbol\",\"goToImplementation\",\"prepareCallHierarchy\",\"incomingCalls\",\"outgoingCalls\"]},\"filePath\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"character\":{\"type\":\"integer\",\"minimum\":1},\"query\":{\"type\":\"string\"}},\"required\":[\"operation\",\"filePath\"],\"additionalProperties\":false}", .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 15000, .destructive = false },
             };
             len += 1;
+        }
+        if (!self.sandbox_locked and (self.tool_mask & mask_read) != 0) {
+            self.combined[len] = self.optionalEntry("ast_grep", "Find syntactic matches in one file using ast-grep.", ast_grep_schema, false);
+            len += 1;
+            if ((self.tool_mask & mask_edit) != 0) {
+                self.combined[len] = self.optionalEntry("ast_edit", "Preview structural changes in one file. Apply with the same arguments and preview ID after reviewing the diff.", ast_edit_schema, true);
+                len += 1;
+            }
+        }
+        if (self.tool_mask != 0 and !self.sandbox_locked) {
+            self.combined[len] = self.optionalEntry("checkpoint", "Mark the start of an exploration within the current user turn.", "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\"}},\"required\":[\"goal\"],\"additionalProperties\":false}", false);
+            self.combined[len + 1] = self.optionalEntry("rewind", "Replace the current exploration in model context with a concise findings report. Original session history and file changes are retained.", "{\"type\":\"object\",\"properties\":{\"report\":{\"type\":\"string\"}},\"required\":[\"report\"],\"additionalProperties\":false}", false);
+            len += 2;
+        }
+        if (!self.sandbox_locked and (self.tool_mask & mask_bash) != 0) {
+            self.combined[len] = self.optionalEntry("eval", "Run a persistent JavaScript or sandboxed Python cell. Send reset=true to clear the selected kernel. Python requires approval.", eval_schema, true);
+            self.combined[len + 1] = self.optionalEntry("debug", "Debug a workspace Python file through debugpy or a native executable through lldb-dap. Wait for a stop, set breakpoints, step, and inspect threads, frames, scopes or variables.", debug_schema, true);
+            len += 2;
         }
         var reg = tools.Registry.init(self.combined[0..len]);
         if (self.plugins) |manager| {
@@ -373,6 +585,15 @@ pub const Runtime = struct {
         return reg;
     }
 
+    fn optionalEntry(self: *Runtime, name: []const u8, description: []const u8, schema: []const u8, destructive: bool) tools.Entry {
+        return .{
+            .name = name,
+            .kind = .mcp,
+            .dispatch = &self.dispatch,
+            .spec = .{ .kind = .mcp, .desc = description, .params = &.{}, .schema_json = schema, .out = .{ .max_bytes = 16 * 1024, .stream = false }, .timeout_ms = 30000, .destructive = destructive },
+        };
+    }
+
     fn pluginsAllowed(self: *const Runtime) bool {
         // Custom tools are conservatively destructive; never add them to a
         // read-only registry or let their hooks alter a read-only agent turn.
@@ -395,7 +616,7 @@ pub const Runtime = struct {
         errdefer manager.destroy();
         const base = self.registry();
         for (manager.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.name, "xdev") or base.byName(entry.name) != null) return error.DuplicatePluginTool;
+            if (std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug") or std.mem.eql(u8, entry.name, "xdev") or std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "checkpoint") or std.mem.eql(u8, entry.name, "rewind") or base.byName(entry.name) != null) return error.DuplicatePluginTool;
         }
         self.plugins = manager;
         errdefer self.plugins = null;
@@ -489,6 +710,8 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        self.closeLocalWorkers();
+        if (self.worker_sid) |sid| self.alloc.free(sid);
         if (self.plugins) |manager| manager.destroy();
         if (self.lsp) |*manager| manager.deinit();
         if (self.mcp) |m| m.destroy();
@@ -824,16 +1047,31 @@ pub const Runtime = struct {
         const manager = if (self.lsp) |*m| m else return result;
         if (call.cancel) |c| if (c.isCanceled()) return result;
         const path = switch (call.args) {
-            .read => |a| a.path,
             .write => |a| a.path,
             .edit => |a| a.path,
             .patch => |a| a.path,
             else => return result,
         };
+        const previous = manager.diagnosticsAlloc(path) catch null;
+        defer if (previous) |text| self.alloc.free(text);
         manager.touchFile(path);
         const diagnostics = (manager.diagnosticsAlloc(path) catch return result) orelse return result;
         defer self.alloc.free(diagnostics);
-        const text = std.fmt.allocPrint(self.alloc, "\nLSP diagnostics (server output):\n{s}", .{diagnostics}) catch return result;
+        var delta = std.Io.Writer.Allocating.init(self.alloc);
+        defer delta.deinit();
+        var lines = std.mem.tokenizeScalar(u8, diagnostics, '\n');
+        while (lines.next()) |line| {
+            if (previous) |prior| {
+                var old_lines = std.mem.tokenizeScalar(u8, prior, '\n');
+                while (old_lines.next()) |old| {
+                    if (std.mem.eql(u8, old, line)) break;
+                } else {
+                    delta.writer.print("{s}\n", .{line}) catch return result;
+                }
+            } else delta.writer.print("{s}\n", .{line}) catch return result;
+        }
+        if (delta.written().len == 0) return result;
+        const text = std.fmt.allocPrint(self.alloc, "\nNew or changed LSP diagnostics:\n{s}", .{delta.written()}) catch return result;
         defer self.alloc.free(text);
         const extra = tools.truncate.apply(text, @min(self.max_bytes, text_max_bytes));
         const chunk = self.alloc.dupe(u8, extra.chunk) catch return result;
@@ -854,7 +1092,166 @@ pub const Runtime = struct {
         return @import("../mcp.zig").reportAlloc(self.alloc, self.mcp);
     }
 
+    fn closeLocalWorkers(self: *Runtime) void {
+        if (self.eval_js) |*kernel| kernel.deinit();
+        if (self.eval_python) |*worker| worker.deinit();
+        if (self.debugger) |*worker| worker.deinit();
+        self.eval_js = null;
+        self.eval_python = null;
+        self.debugger = null;
+    }
+
+    fn scopeWorkers(self: *Runtime, call: tools.Call) !void {
+        const sid = call.session_id orelse return error.SessionRequired;
+        if (self.worker_sid) |current| if (std.mem.eql(u8, current, sid)) return;
+        const copy = try self.alloc.dupe(u8, sid);
+        self.closeLocalWorkers();
+        if (self.worker_sid) |current| self.alloc.free(current);
+        self.worker_sid = copy;
+    }
+
+    fn startLocalWorker(self: *Runtime, mode: []const u8, workspace: ?[]const u8) !@import("../mcp.zig").LocalWorker {
+        if (@import("builtin").os.tag != .linux) return error.LocalWorkerRequiresLinux;
+        const base = [_][]const u8{
+            "bwrap",     "--unshare-all", "--die-with-parent", "--clearenv",
+            "--ro-bind", "/usr",          "/usr",              "--ro-bind-try",
+            "/lib",      "/lib",          "--ro-bind-try",     "/lib64",
+            "/lib64",    "--dev",         "/dev",              "--proc",
+            "/proc",     "--tmpfs",       "/tmp",              "--setenv",
+            "HOME",      "/tmp",          "--setenv",          "PATH",
+            "/usr/bin",
+        };
+        const cmd = [_][]const u8{ "--", "/usr/bin/python3", "-I", "-u", "-c", local_worker_script, mode };
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.alloc);
+        try argv.appendSlice(self.alloc, &base);
+        if (workspace) |root| {
+            if (std.mem.eql(u8, root, "/")) return error.InvalidDebugWorkspace;
+            try argv.appendSlice(self.alloc, &.{ "--ro-bind", root, "/workspace", "--chdir", "/workspace" });
+        } else try argv.appendSlice(self.alloc, &.{ "--chdir", "/tmp" });
+        try argv.appendSlice(self.alloc, &cmd);
+        return @import("../mcp.zig").LocalWorker.start(self.alloc, argv.items);
+    }
+
+    fn localOutput(self: *Runtime, call: tools.Call, output: []const u8, failed: bool) !tools.Result {
+        var result = try shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply(output, @min(self.max_bytes, text_max_bytes)));
+        if (failed) result.final = .{ .failed = .{ .kind = .internal, .msg = "Local execution failed" } };
+        return result;
+    }
+
+    fn workerResult(self: *Runtime, call: tools.Call, value: std.json.Value) !tools.Result {
+        if (value != .object) return error.InvalidWorkerReply;
+        const payload = value.object.get("result") orelse return error.InvalidWorkerReply;
+        if (payload != .object) return error.InvalidWorkerReply;
+        const output = payload.object.get("output") orelse return error.InvalidWorkerReply;
+        const failed = payload.object.get("isError") orelse return error.InvalidWorkerReply;
+        if (output != .string or failed != .bool) return error.InvalidWorkerReply;
+        return self.localOutput(call, output.string, failed.bool);
+    }
+
+    fn runEval(self: *Runtime, call: tools.Call) !tools.Result {
+        try self.scopeWorkers(call);
+        const Request = struct { language: enum { javascript, python }, code: ?[]const u8 = null, reset: bool = false };
+        const parsed = try std.json.parseFromSlice(Request, self.alloc, call.args.mcp.arguments, .{});
+        defer parsed.deinit();
+        const args = parsed.value;
+        if (args.reset) {
+            if (args.code != null) return error.InvalidToolArgs;
+            switch (args.language) {
+                .javascript => {
+                    if (self.eval_js) |*kernel| kernel.deinit();
+                    self.eval_js = null;
+                },
+                .python => {
+                    if (self.eval_python) |*worker| worker.deinit();
+                    self.eval_python = null;
+                },
+            }
+            return self.localOutput(call, "Kernel reset.", false);
+        }
+        const code = args.code orelse return error.InvalidToolArgs;
+        if (code.len == 0 or code.len > 32 * 1024) return error.InvalidToolArgs;
+        if (args.language == .javascript) {
+            if (self.eval_js == null) self.eval_js = try @import("../plugins.zig").EvalKernel.init();
+            const result = try self.eval_js.?.run(self.alloc, code, call.cancel);
+            defer self.alloc.free(result.output);
+            if (call.cancel) |cancel| {
+                if (cancel.isCanceled()) {
+                    self.eval_js.?.deinit();
+                    self.eval_js = null;
+                    return error.Canceled;
+                }
+            }
+            return self.localOutput(call, result.output, result.isError);
+        }
+        if (self.eval_python == null) self.eval_python = try self.startLocalWorker("python", null);
+        const response = self.eval_python.?.request(.{ .code = code }, call.cancel) catch |err| {
+            self.eval_python.?.deinit();
+            self.eval_python = null;
+            return err;
+        };
+        defer response.deinit();
+        return self.workerResult(call, response.value);
+    }
+
+    fn runDebug(self: *Runtime, call: tools.Call) !tools.Result {
+        try self.scopeWorkers(call);
+        const Request = struct {
+            op: enum { start, stop, wait, breakpoints, threads, stack, scopes, variables, @"continue", next, step_in, step_out },
+            path: ?[]const u8 = null,
+            lines: ?[]const u32 = null,
+            id: ?u32 = null,
+        };
+        const parsed = try std.json.parseFromSlice(Request, self.alloc, call.args.mcp.arguments, .{});
+        defer parsed.deinit();
+        const args = parsed.value;
+        if (args.op == .stop) {
+            if (self.debugger) |*debugger| debugger.deinit();
+            self.debugger = null;
+            return self.localOutput(call, "Debug session stopped.", false);
+        }
+        if (args.op == .start and self.debugger != null) return error.DebugSessionActive;
+        if (args.op != .start and self.debugger == null) return error.NoDebugSession;
+        const root = try std.Io.Dir.cwd().realPathFileAlloc(sys.io, ".", self.alloc);
+        defer self.alloc.free(root);
+        const path = if (args.op == .start or args.op == .breakpoints) blk: {
+            const local = args.path orelse return error.InvalidToolArgs;
+            const file = try path_guard.openFile(local, .{ .mode = .read_only });
+            file.close(sys.io);
+            const absolute = try std.fs.path.resolve(self.alloc, &.{ root, local });
+            defer self.alloc.free(absolute);
+            if (absolute.len <= root.len or !std.mem.startsWith(u8, absolute, root) or absolute[root.len] != '/') return error.InvalidDebugWorkspace;
+            break :blk try std.fs.path.join(self.alloc, &.{ "/workspace", absolute[root.len + 1 ..] });
+        } else null;
+        defer if (path) |p| self.alloc.free(p);
+        if (args.op == .breakpoints) {
+            const lines = args.lines orelse return error.InvalidToolArgs;
+            if (lines.len > 64) return error.InvalidToolArgs;
+            for (lines) |line| if (line == 0) return error.InvalidToolArgs;
+        }
+        switch (args.op) {
+            .stack, .scopes, .variables, .@"continue", .next, .step_in, .step_out => if ((args.id orelse 0) == 0) return error.InvalidToolArgs,
+            else => {},
+        }
+        if (args.op == .start) self.debugger = try self.startLocalWorker("debug", root);
+        const response = self.debugger.?.request(.{ .op = @tagName(args.op), .id = args.id, .path = path, .lines = args.lines, .source_root = if (args.op == .start) root else null }, call.cancel) catch |err| {
+            self.debugger.?.deinit();
+            self.debugger = null;
+            return err;
+        };
+        defer response.deinit();
+        const result = try self.workerResult(call, response.value);
+        if (args.op == .start and result.final != .ok) {
+            self.debugger.?.deinit();
+            self.debugger = null;
+        }
+        return result;
+    }
+
     fn runMcp(self: *Runtime, call: tools.Call) !tools.Result {
+        if (std.mem.eql(u8, call.args.mcp.name, "eval")) return self.runEval(call);
+        if (std.mem.eql(u8, call.args.mcp.name, "debug")) return self.runDebug(call);
+        if (std.mem.eql(u8, call.args.mcp.name, "ast_grep") or std.mem.eql(u8, call.args.mcp.name, "ast_edit")) return self.runAst(call);
         const mcp = @import("../mcp.zig");
         const manager = self.mcp orelse return error.McpServerNotFound;
         if (std.mem.eql(u8, call.args.mcp.name, "mcp_call")) {
@@ -889,6 +1286,122 @@ pub const Runtime = struct {
         defer self.alloc.free(raw);
         if (raw.len > self.max_bytes) return error.McpInventoryTooLarge;
         return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply(raw, self.max_bytes));
+    }
+
+    fn runAst(self: *Runtime, call: tools.Call) !tools.Result {
+        const Bytes = struct { start: usize, end: usize };
+        const Match = struct {
+            text: []const u8,
+            range: struct { byteOffset: Bytes, start: struct { line: usize, column: usize } },
+            replacement: ?[]const u8 = null,
+            replacementOffsets: ?Bytes = null,
+        };
+        const Request = struct {
+            path: []const u8,
+            language: []const u8,
+            pattern: []const u8,
+            replacement: ?[]const u8 = null,
+            preview_id: ?[]const u8 = null,
+        };
+        const parsed = try std.json.parseFromSlice(Request, self.alloc, call.args.mcp.arguments, .{});
+        defer parsed.deinit();
+        const args = parsed.value;
+        const replacement: []const u8 = args.replacement orelse "";
+        const is_edit = std.mem.eql(u8, call.args.mcp.name, "ast_edit");
+        if (is_edit != (args.replacement != null) or (!is_edit and args.preview_id != null) or
+            args.language.len == 0 or args.language.len > 32 or args.pattern.len == 0 or args.pattern.len > 8192 or
+            replacement.len > 8192) return error.InvalidToolArgs;
+        for (args.language) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '#' and c != '-') return error.InvalidToolArgs;
+        if (std.mem.indexOfScalar(u8, args.pattern, 0) != null or std.mem.indexOfScalar(u8, replacement, 0) != null) return error.InvalidToolArgs;
+        const file = try path_guard.openFile(args.path, .{ .mode = .read_only, .lock = .shared, .lock_nonblocking = true });
+        var file_open = true;
+        defer if (file_open) file.close(sys.io);
+        var io_buf: [4096]u8 = undefined;
+        var reader = file.readerStreaming(sys.io, &io_buf);
+        const original = try reader.interface.allocRemaining(self.alloc, .limited(1024 * 1024));
+        defer self.alloc.free(original);
+        if (!std.unicode.utf8ValidateSlice(original) or std.mem.indexOfScalar(u8, original, 0) != null) return error.BinaryFile;
+        if (std.c.lseek(file.handle, 0, std.c.SEEK.SET) < 0) return error.Io;
+
+        const argv = [_][]const u8{ "ast-grep", "run", "--custom-languages=ignore", "--stdin", "--json=compact", "--lang", args.language, "--pattern", args.pattern, "--rewrite", replacement };
+        const cmd = shared.runFile(self.alloc, file, if (is_edit) &argv else argv[0 .. argv.len - 2], 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return error.AstGrepNotInstalled,
+            else => return err,
+        };
+        defer self.alloc.free(cmd.stdout);
+        defer self.alloc.free(cmd.stderr);
+        const code = switch (cmd.term) {
+            .exited => |status| status,
+            else => return error.AstGrepFailed,
+        };
+        if (code == 1) {
+            if (args.preview_id != null) return error.StaleAstPreview;
+            return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply("No AST matches.", 16 * 1024));
+        }
+        if (code != 0) return error.AstGrepFailed;
+        const matches = try std.json.parseFromSlice([]Match, self.alloc, cmd.stdout, .{ .ignore_unknown_fields = true });
+        defer matches.deinit();
+        const items = matches.value;
+        if (!is_edit) {
+            const raw = try std.json.Stringify.valueAlloc(self.alloc, .{ .path = args.path, .total = items.len, .matches = items[0..@min(items.len, 30)] }, .{});
+            defer self.alloc.free(raw);
+            return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply(raw, 16 * 1024));
+        }
+
+        std.sort.pdq(Match, items, {}, struct {
+            fn less(_: void, a: Match, b: Match) bool {
+                return (a.replacementOffsets orelse a.range.byteOffset).start < (b.replacementOffsets orelse b.range.byteOffset).start;
+            }
+        }.less);
+        var updated: std.Io.Writer.Allocating = .init(self.alloc);
+        defer updated.deinit();
+        var cursor: usize = 0;
+        for (items) |match| {
+            const span = match.replacementOffsets orelse match.range.byteOffset;
+            const found = match.range.byteOffset;
+            const replacement_text = match.replacement orelse return error.AstGrepFailed;
+            if (span.start < cursor or span.end <= span.start or span.end > original.len or
+                found.end < found.start or found.end > original.len or
+                !std.mem.eql(u8, original[found.start..found.end], match.text)) return error.InvalidAstMatch;
+            if (replacement_text.len + span.start - cursor + updated.written().len > 1024 * 1024) return error.TooLarge;
+            try updated.writer.writeAll(original[cursor..span.start]);
+            try updated.writer.writeAll(replacement_text);
+            cursor = span.end;
+        }
+        try updated.writer.writeAll(original[cursor..]);
+        if (updated.written().len > 1024 * 1024) return error.TooLarge;
+        if (std.mem.eql(u8, original, updated.written())) {
+            if (args.preview_id != null) return error.StaleAstPreview;
+            return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply("No structural changes.", 16 * 1024));
+        }
+
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        for ([_][]const u8{ args.path, original, updated.written() }) |part| {
+            var size: [8]u8 = undefined;
+            std.mem.writeInt(u64, &size, @intCast(part.len), .little);
+            hash.update(&size);
+            hash.update(part);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        const id = std.fmt.bytesToHex(digest, .lower);
+        if (args.preview_id) |preview_id| {
+            if (!std.mem.eql(u8, preview_id, &id)) return error.StaleAstPreview;
+            var edit_call = call;
+            edit_call.kind = .edit;
+            edit_call.args = .{ .edit = .{ .path = args.path, .old = original, .new = updated.written(), .require_full_match = true } };
+            // Release the read lock before the edit handler takes its exclusive lock.
+            file.close(sys.io);
+            file_open = false;
+            var discard: tools.Sink = .{ .vt = &.{ .push = struct {
+                fn push(_: *tools.Sink, _: tools.Event) anyerror!void {}
+            }.push } };
+            return self.withDiagnostics(edit_call, try self.runEdit(edit_call, &discard));
+        }
+        const raw = try std.json.Stringify.valueAlloc(self.alloc, .{ .preview_id = &id, .path = args.path, .changes = items }, .{});
+        defer self.alloc.free(raw);
+        if (raw.len > 16 * 1024) return error.AstPreviewTooLarge;
+        return shared.buildSlicedResult(self.alloc, call.id, call.at_ms, tools.truncate.apply(raw, 16 * 1024));
     }
 
     fn runSwarm(self: *Runtime, call: tools.Call) !tools.Result {

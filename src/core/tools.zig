@@ -98,6 +98,7 @@ pub const CancelSrc = struct {
 /// Keep the common tools visible and defer detailed schemas for optional tools.
 pub fn isDeferred(entry: Entry) bool {
     return entry.origin == .plugin or (entry.origin == .native and switch (entry.kind) {
+        .mcp => std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug"),
         .github, .ffmpeg, .lsp => true,
         else => false,
     });
@@ -105,6 +106,7 @@ pub fn isDeferred(entry: Entry) bool {
 
 pub const Call = struct {
     codemode_child: bool = false,
+    session_id: ?[]const u8 = null,
     config_approved: bool = false,
     id: []const u8,
     kind: Kind,
@@ -166,6 +168,7 @@ pub const Call = struct {
         path: []const u8,
         old: ?[]const u8 = null,
         anchors: ?[]const u8 = null,
+        require_full_match: bool = false,
         new: []const u8,
         all: bool = false,
     };

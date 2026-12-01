@@ -152,5 +152,21 @@ char *pz_js_run_script(pz_js *p, const char *source, size_t len, void *opaque,
     JS_FreeValue(p->ctx, fn);
     return copy_result(p, settle(p, result));
 }
+char *pz_js_cell(pz_js *p, const char *source, size_t len, void *opaque, pz_js_host_cancel host_cancel) {
+    JS_UpdateStackTop(p->rt);
+    p->host = opaque;
+    p->host_cancel = host_cancel;
+    p->deadline = milliseconds() + 2000;
+    JSValue result = settle(p, JS_Eval(p->ctx, source, len, "eval.js", JS_EVAL_TYPE_GLOBAL));
+    if (JS_IsObject(result)) {
+        JSValue json = JS_JSONStringify(p->ctx, result, JS_UNDEFINED, JS_UNDEFINED);
+        JS_FreeValue(p->ctx, result);
+        result = json;
+    }
+    char *output = copy_result(p, result);
+    p->host = NULL;
+    p->host_cancel = NULL;
+    return output;
+}
 const char *pz_js_error(pz_js *p) { return p->error; }
 void pz_js_free_string(char *s) { free(s); }
