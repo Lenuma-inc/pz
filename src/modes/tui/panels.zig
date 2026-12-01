@@ -53,6 +53,7 @@ pub const Panels = struct {
     usage: core.providers.Usage = .{},
     has_usage: bool = false,
     limits: ?quota.Limits = null,
+    codex_quota: ?quota.CodexQuota = null,
     cost_micents: u64 = 0, // cumulative cost in 1/100000 of a dollar
     cum_tok: u64 = 0, // latest turn tokens for context gauge
     tot_in: u64 = 0,
@@ -287,8 +288,16 @@ pub const Panels = struct {
         {
             var x = rect.x;
             var quota_buf: [256]u8 = undefined;
-            const show_limits = self.limits != null or std.mem.eql(u8, self.provider.items, "openai") or std.mem.eql(u8, self.provider.items, "openrouter");
-            const hint = if (show_limits) quota.formatForModel(self.limits, self.model.items, &quota_buf) catch return error.NoSpaceLeft else "drag: select";
+            var codex_buf: [96]u8 = undefined;
+            var combined_buf: [384]u8 = undefined;
+            const show_provider = self.limits != null or std.mem.eql(u8, self.provider.items, "openai") or std.mem.eql(u8, self.provider.items, "openrouter");
+            const provider_hint = if (show_provider) quota.formatForModel(self.limits, self.model.items, &quota_buf) catch return error.NoSpaceLeft else "drag: select";
+            const show_limits = show_provider or self.codex_quota != null;
+            const hint = if (self.codex_quota) |value| blk: {
+                const codex_hint = quota.formatCodexLeft(value, &codex_buf) catch return error.NoSpaceLeft;
+                if (self.limits == null or codex_hint.len + 3 + provider_hint.len >= rect.w) break :blk codex_hint;
+                break :blk std.fmt.bufPrint(&combined_buf, "{s} | {s}", .{ codex_hint, provider_hint }) catch return error.NoSpaceLeft;
+            } else provider_hint;
             if (show_limits) {
                 const cols = @min(hint.len, rect.w);
                 const path_end = x_end - cols - @intFromBool(cols < rect.w);
@@ -324,6 +333,8 @@ pub const Panels = struct {
     fn renderPluginFooter(self: *const Panels, manager: *@import("../../core/plugins.zig").Manager, frm: *frame.Frame, rect: Rect) !bool {
         var quota_buf: [256]u8 = undefined;
         const limits_text = try quota.formatForModel(self.limits, self.model.items, &quota_buf);
+        var codex_buf: [96]u8 = undefined;
+        const codex_text = if (self.codex_quota) |value| try quota.formatCodexLeft(value, &codex_buf) else null;
         const raw = try manager.footer(self.alloc, .{
             .width = rect.w, .height = @min(rect.h, 2),
             .model = self.model.items, .provider = self.provider.items,
@@ -333,7 +344,7 @@ pub const Panels = struct {
             .contextTokens = self.cum_tok, .contextLimit = self.ctx_limit,
             .costMicents = self.cost_micents, .subscription = self.is_sub,
             .turns = self.turns, .backgroundRunning = self.bg_running,
-            .limits = limits_text,
+            .limits = limits_text, .codexQuota = codex_text,
         });
         defer self.alloc.free(raw);
         const Segment = struct { text: []const u8, fg: ?u24 = null, bg: ?u24 = null };

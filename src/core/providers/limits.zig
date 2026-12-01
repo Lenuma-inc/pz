@@ -1,6 +1,35 @@
 //! Subscription quotas reported by the selected provider, never inferred from tokens.
 const std = @import("std");
 
+pub const CodexQuota = struct {
+    pub const Window = struct {
+        usedPercent: f64,
+        windowDurationMins: ?u32 = null,
+        resetsAt: ?i64 = null,
+    };
+    primary: ?@This().Window = null,
+    secondary: ?@This().Window = null,
+};
+
+pub fn formatCodexLeft(value: CodexQuota, buf: []u8) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
+    try writer.writeAll("Codex left");
+    for ([_]?CodexQuota.Window{ value.primary, value.secondary }, [_][]const u8{ "primary", "secondary" }) |maybe, label| {
+        const window = maybe orelse continue;
+        try writer.writeByte(' ');
+        if (window.windowDurationMins) |minutes| {
+            if (minutes >= 1440 and minutes % 1440 == 0)
+                try writer.print("{d}d", .{minutes / 1440})
+            else if (minutes >= 60 and minutes % 60 == 0)
+                try writer.print("{d}h", .{minutes / 60})
+            else
+                try writer.print("{d}m", .{minutes});
+        } else try writer.writeAll(label);
+        try writer.print(":{d:.0}%", .{100 - window.usedPercent});
+    }
+    return writer.buffered();
+}
+
 pub const Window = struct {
     used: f64,
     minutes: ?u32 = null,

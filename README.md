@@ -439,6 +439,15 @@ the report in place of that exploration. Original session events and any
 workspace changes are retained. A new user message closes the active range.
 
 
+### Codex subscription quota
+
+The TUI footer shows remaining quota from the local `codex` login and
+refreshes it in the background. Run `/usage` for the full quota windows.
+The command needs Codex on PATH and uses its App Server. Each window shows
+used and remaining percentages and the time until reset when available.
+These windows belong to Codex and are separate from the allowance granted
+to pz through Sign in with ChatGPT.
+
 ### Persistent eval, debugging, and LSP feedback
 
 Through `xdev`, `eval` runs JavaScript in QuickJS or Python in an isolated

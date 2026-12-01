@@ -21,6 +21,7 @@ pub const cmds = [_]Cmd{
     .{ .name = "compact", .desc = "Compact session" },
     .{ .name = "copy", .desc = "Copy last response" },
     .{ .name = "cost", .desc = "Show token costs" },
+    .{ .name = "usage", .desc = "Show quota from local Codex login" },
     .{ .name = "exit", .desc = "Exit" },
     .{ .name = "export", .desc = "Export to markdown" },
     .{ .name = "fork", .desc = "Fork session" },

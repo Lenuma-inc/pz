@@ -2131,6 +2131,136 @@ fn fdWriteAll(fd: std.posix.fd_t, bytes: []const u8) !void {
     while (off < bytes.len) off += try fdWrite(fd, bytes[off..]);
 }
 
+const CodexQuota = @import("../core/providers/limits.zig").CodexQuota;
+
+fn readCodexQuota(alloc: std.mem.Allocator, io: std.Io, cancel: ?*const std.atomic.Value(bool)) !CodexQuota {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "codex", "app-server", "--listen", "stdio://" },
+        .expand_arg0 = .expand,
+        .cwd = .{ .path = "/" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.CodexNotInstalled,
+        else => return err,
+    };
+    defer child.kill(io);
+    const input = child.stdin orelse return error.CodexQuotaUnavailable;
+    const output = child.stdout orelse return error.CodexQuotaUnavailable;
+    try input.writeStreamingAll(io, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"pz\",\"version\":\"1\"}}}\n");
+
+    const Reply = struct {
+        id: ?i64 = null,
+        result: ?std.json.Value = null,
+    };
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 8000;
+    var initialized = false;
+    var buf: [65536]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
+        const remaining = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (remaining <= 0) return error.CodexQuotaTimeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = output.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, @intCast(@min(remaining, 100))) == 0) continue;
+        const n = try fdRead(output.handle, buf[len..]);
+        if (n == 0) return error.CodexQuotaUnavailable;
+        len += n;
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, buf[0..len], start, '\n')) |end| {
+            const line = buf[start..end];
+            start = end + 1;
+            const parsed = std.json.parseFromSlice(Reply, alloc, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer parsed.deinit();
+            const id = parsed.value.id orelse continue;
+            if (id == 1 and !initialized) {
+                if (parsed.value.result == null) return error.CodexQuotaUnavailable;
+                try input.writeStreamingAll(io, "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n");
+                initialized = true;
+                continue;
+            }
+            if (id != 2 or !initialized) continue;
+            const result = parsed.value.result orelse return error.CodexQuotaUnavailable;
+            if (result != .object) return error.CodexQuotaUnavailable;
+            const limits = result.object.get("rateLimits") orelse return error.CodexQuotaUnavailable;
+            if (limits != .object) return error.CodexQuotaUnavailable;
+            const quota = try std.json.parseFromValue(CodexQuota, alloc, limits, .{ .ignore_unknown_fields = true });
+            defer quota.deinit();
+            if (quota.value.primary == null and quota.value.secondary == null) return error.CodexQuotaUnavailable;
+            for ([_]?CodexQuota.Window{ quota.value.primary, quota.value.secondary }) |maybe| if (maybe) |window| {
+                if (!std.math.isFinite(window.usedPercent) or window.usedPercent < 0 or window.usedPercent > 100) return error.CodexQuotaUnavailable;
+            };
+            return quota.value;
+        }
+        if (start != 0) {
+            std.mem.copyForwards(u8, buf[0 .. len - start], buf[start..len]);
+            len -= start;
+        }
+        if (len == buf.len) return error.CodexQuotaUnavailable;
+    }
+}
+
+const CodexFooterRefresh = struct {
+    io: std.Io,
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = .init(false),
+    canceled: std.atomic.Value(bool) = .init(false),
+    result: ?CodexQuota = null,
+    next_ms: i64 = 0,
+
+    fn fetch(self: *CodexFooterRefresh) void {
+        self.result = readCodexQuota(std.heap.smp_allocator, self.io, &self.canceled) catch null;
+        self.done.store(true, .release);
+    }
+
+    fn tick(self: *CodexFooterRefresh, panels: *tui_panels.Panels) bool {
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (self.thread) |thread| {
+            if (!self.done.load(.acquire)) return false;
+            thread.join();
+            self.thread = null;
+            panels.codex_quota = self.result;
+            self.next_ms = now + 120_000;
+            return true;
+        }
+        if (now < self.next_ms) return false;
+        self.done.store(false, .release);
+        self.thread = std.Thread.spawn(.{}, fetch, .{self}) catch {
+            self.next_ms = now + 120_000;
+            return false;
+        };
+        return false;
+    }
+
+    fn deinit(self: *CodexFooterRefresh) void {
+        self.canceled.store(true, .release);
+        if (self.thread) |thread| thread.join();
+    }
+};
+
+fn writeCodexQuota(out: *std.Io.Writer, quota: CodexQuota, now_seconds: i64) !void {
+    try out.writeAll("Codex quota (local Codex account)\n");
+    for ([_]?CodexQuota.Window{ quota.primary, quota.secondary }, [_][]const u8{ "Primary", "Secondary" }) |maybe, label| {
+        const window = maybe orelse continue;
+        if (window.windowDurationMins) |mins| {
+            if (mins >= 1440 and mins % 1440 == 0) try out.print("{d}d", .{mins / 1440}) else
+                if (mins >= 60 and mins % 60 == 0) try out.print("{d}h", .{mins / 60}) else try out.print("{d}m", .{mins});
+        } else try out.writeAll(label);
+        try out.print("  {d:.0}% used  {d:.0}% left", .{ window.usedPercent, 100 - window.usedPercent });
+        if (window.resetsAt) |reset| {
+            const minutes = @divFloor(@max(0, reset -| now_seconds), 60);
+            if (minutes == 0) try out.writeAll("  ·  resets in <1m") else
+                try out.print("  ·  resets in {d}h {d}m", .{ @divFloor(minutes, 60), @mod(minutes, 60) });
+        }
+        try out.writeByte('\n');
+    }
+    try out.writeAll("Separate from the allowance granted to pz.\n");
+}
+
 fn execWithIoHooks(
     alloc: std.mem.Allocator,
     run_cmd: cli.Run,
@@ -3294,7 +3424,11 @@ fn runTui(
             try ui.draw(out);
         }
 
+        var codex_footer: CodexFooterRefresh = .{ .io = run_cmd.io };
+        defer codex_footer.deinit();
+        const show_codex_footer = run_cmd.cfg.provider_cmd == null and pol.allowsCmd("usage");
         while (true) {
+            if (show_codex_footer and codex_footer.tick(&ui.panels)) try ui.draw(out);
             try maybeShowVersionUpdate(alloc, &ui, &ver_check, &ver_notice_done, out);
             if (tui_term.pollResize()) {
                 if (tui_term.size(std.posix.STDOUT_FILENO)) |sz| {
@@ -5302,7 +5436,7 @@ fn handleSlashCommand(
     const cmd = if (sp) |i| body[0..i] else body;
     const arg = if (sp) |i| std.mem.trim(u8, body[i + 1 ..], " \t") else "";
 
-    const Cmd = enum { help, quit, exit, session, model, provider, tools, mcp, lsp, plugins, bg, upgrade, new, @"resume", tree, fork, compact, @"export", settings, hotkeys, login, logout, clear, cost, copy, name, reload, share, changelog };
+    const Cmd = enum { help, quit, exit, session, model, provider, tools, mcp, lsp, plugins, bg, upgrade, new, @"resume", tree, fork, compact, @"export", settings, hotkeys, login, logout, clear, cost, usage, copy, name, reload, share, changelog };
     const cmd_map = std.StaticStringMap(Cmd).initComptime(.{
         .{ "help", .help },
         .{ "quit", .quit },
@@ -5328,6 +5462,7 @@ fn handleSlashCommand(
         .{ "logout", .logout },
         .{ "clear", .clear },
         .{ "cost", .cost },
+        .{ "usage", .usage },
         .{ "copy", .copy },
         .{ "name", .name },
         .{ "reload", .reload },
@@ -5786,6 +5921,21 @@ fn handleSlashCommand(
         },
         .clear => return .clear,
         .cost => return .cost,
+        .usage => {
+            if (arg.len != 0) {
+                try out.writeAll("usage: /usage\n");
+                return .handled;
+            }
+            const quota = readCodexQuota(alloc, audit_hooks.io, null) catch |err| {
+                try out.writeAll(switch (err) {
+                    error.CodexNotInstalled => "Codex quota unavailable: codex was not found in PATH.\n",
+                    error.CodexQuotaTimeout => "Codex quota unavailable: the App Server did not respond in time.\n",
+                    else => "Codex quota unavailable. Check codex login status and try again.\n",
+                });
+                return .handled;
+            };
+            try writeCodexQuota(out, quota, @divFloor(std.Io.Clock.real.now(audit_hooks.io).toMilliseconds(), 1000));
+        },
         .copy => return .copy,
         .name => {
             if (arg.len == 0) {
