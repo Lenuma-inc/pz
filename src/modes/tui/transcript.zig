@@ -54,6 +54,9 @@ const Block = struct {
     tool_args: []const u8 = "",
     tool_args_truncated: bool = false,
     tool_id: []const u8 = "",
+    row_cache_width: usize = std.math.maxInt(usize),
+    row_cache_len: usize = 0,
+    row_cache_rows: usize = 0,
 
     pub fn deinit(self: *Block, alloc: std.mem.Allocator) void {
         if (self.tool_name.len > 0) alloc.free(self.tool_name);
@@ -73,6 +76,7 @@ const Block = struct {
         if (self.alternate_buf.items.len == 0 and !self.has_alternate) return;
         std.mem.swap(std.ArrayListUnmanaged(u8), &self.buf, &self.alternate_buf);
         std.mem.swap(std.ArrayListUnmanaged(Span), &self.spans, &self.alternate_spans);
+        self.row_cache_width = std.math.maxInt(usize);
     }
 
     fn styleAt(self: *const Block, pos: usize) frame.Style {
@@ -163,6 +167,7 @@ pub const Transcript = struct {
                     if (last.kind == .text and last.seq <= seq) {
                         try ensureUtf8(t);
                         try last.buf.appendSlice(self.alloc, t);
+                        last.row_cache_width = std.math.maxInt(usize);
                         return;
                     }
                 }
@@ -175,6 +180,7 @@ pub const Transcript = struct {
                     if (last.kind == .thinking and last.seq <= seq) {
                         try ensureUtf8(t);
                         try last.buf.appendSlice(self.alloc, t);
+                        last.row_cache_width = std.math.maxInt(usize);
                         return;
                     }
                 }
@@ -777,11 +783,19 @@ pub const Transcript = struct {
         return true;
     }
 
-    fn blockLineCount(alloc: std.mem.Allocator, b: *const Block, w: usize) RenderError!usize {
+    fn blockLineCount(alloc: std.mem.Allocator, b: *Block, w: usize) RenderError!usize {
+        if (b.row_cache_width == w and b.row_cache_len == b.buf.items.len) return b.row_cache_rows;
         if (b.kind == .image) return image.img_rows;
-        if (b.line_mode == .ellipsis) return if (w == 0) 0 else 1;
-        if (b.kind == .text or b.kind == .user) return countMdLines(alloc, b.text(), w);
-        return countLines(b.text(), w);
+        const rows = if (b.line_mode == .ellipsis)
+            @as(usize, if (w == 0) 0 else 1)
+        else if (b.kind == .text or b.kind == .user)
+            try countMdLines(alloc, b.text(), w)
+        else
+            countLines(b.text(), w);
+        b.row_cache_width = w;
+        b.row_cache_len = b.buf.items.len;
+        b.row_cache_rows = rows;
+        return rows;
     }
 
     fn takeSeq(self: *Transcript) u64 {
