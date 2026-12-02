@@ -100,7 +100,10 @@ pub const Parsed = struct {
     show_version: bool = false,
     show_upgrade: bool = false,
     show_changelog: bool = false,
+    docs: ?DocsTopic = null,
 };
+
+pub const DocsTopic = enum { guide, config, sessions, automation, tools, workers, web, lsp, mcp, codemode, git, ffmpeg, hashline, plugins, examples };
 
 pub const SessionSel = union(enum) {
     auto,
@@ -148,6 +151,7 @@ pub const ParseError = error{
     MissingAppendSystemPromptValue,
     MissingMaxTurnsValue,
     InvalidMaxTurns,
+    InvalidDocsTopic,
 };
 
 pub const mode_map = std.StaticStringMap(Mode).initComptime(.{
@@ -207,6 +211,7 @@ pub fn parse(argv: []const []const u8) ParseError!Parsed {
         system_prompt,
         append_system_prompt,
         changelog,
+        docs,
         max_turns,
     };
     const flag_map = std.StaticStringMap(Flag).initComptime(.{
@@ -245,6 +250,7 @@ pub fn parse(argv: []const []const u8) ParseError!Parsed {
         .{ "--system-prompt", .system_prompt },
         .{ "--append-system-prompt", .append_system_prompt },
         .{ "--changelog", .changelog },
+        .{ "--docs", .docs },
         .{ "--max-turns", .max_turns },
     });
     const resume_cmd = argv.len > 0 and std.mem.eql(u8, argv[0], "resume");
@@ -272,6 +278,10 @@ pub fn parse(argv: []const []const u8) ParseError!Parsed {
                 .version => out.show_version = true,
                 .upgrade => out.show_upgrade = true,
                 .changelog => out.show_changelog = true,
+                .docs => out.docs = if (eq_val) |topic|
+                    std.meta.stringToEnum(DocsTopic, topic) orelse return error.InvalidDocsTopic
+                else
+                    .guide,
                 .cont => try setSession(&out, &session_seen, .cont),
                 .resm => try setSession(&out, &session_seen, .picker),
                 .last => {

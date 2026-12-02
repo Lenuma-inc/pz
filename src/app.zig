@@ -34,6 +34,7 @@ pub fn run(init: std.process.Init) !u8 {
         .help => |txt| try out.writeAll(txt),
         .version => |txt| try out.writeAll(txt),
         .changelog => |txt| try out.writeAll(txt),
+        .docs => |txt| try out.writeAll(txt),
         .upgrade => {
             const outcome = try update.runOutcome(alloc, init.io, init.environ_map, env.home);
             defer outcome.deinit(alloc);

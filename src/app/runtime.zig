@@ -5533,7 +5533,7 @@ fn handleSlashCommand(
                 \\  /settings          Current settings
                 \\  /model [id]        Set/select model
                 \\  /provider <id>     Set/show provider
-                \\  /tools [list|all]  Set/show tools
+                \\  /tools [all|none|names]  Set/show tools
                 \\  /lsp [list|download [server]]  Status or explicit server download
                 \\  /plugins [list]    JavaScript plugin tools, commands and events
                 \\  /mcp [list]        MCP servers, status and tools
@@ -7341,6 +7341,16 @@ fn buildSystemPrompt(alloc: std.mem.Allocator, run_cmd: cli.Run, home: ?[]const 
     return buildSystemPromptWithApproval(alloc, run_cmd, home, null);
 }
 
+const harness_prompt =
+    \\You are a coding assistant running in pz.
+    \\For pz questions and configuration tasks, start with the installed binary's documentation. Use `pz --help` for CLI options and `pz --docs` for the general guide.
+    \\Use `pz --docs=config` for settings and providers, `pz --docs=sessions` for TUI commands and session history, and `pz --docs=automation` for headless modes and the stdin/stdout RPC protocol.
+    \\For tools and tool integrations, start at `pz --docs=tools`. Its index lists focused guides for configuration, discovery, and workflows. Read the relevant topic and use the schemas exposed in the current turn for exact arguments.
+    \\Before designing, writing, or debugging a pz plugin, read `pz --docs=plugins` and the relevant code in `pz --docs=examples`. The plugin API and examples are bundled with this pz build and are available without a source checkout. Use them to choose supported hooks, APIs, and configuration.
+    \\These documentation commands print information without starting a session.
+    \\If the agent or swarm tools are available, use them to delegate work when requested. Interactive slash commands are entered by the user in the TUI.
+;
+
 fn buildSystemPromptWithApproval(alloc: std.mem.Allocator, run_cmd: cli.Run, home: ?[]const u8, approval: ?core.context.Approval) !?[]u8 {
     if (run_cmd.cfg.policy_lock.system_prompt and
         (run_cmd.system_prompt != null or run_cmd.append_system_prompt != null))
@@ -7362,15 +7372,20 @@ fn buildSystemPromptWithApproval(alloc: std.mem.Allocator, run_cmd: cli.Run, hom
         return try alloc.dupe(u8, sp);
     }
 
-    const ctx = try core.context.loadWithApproval(alloc, run_cmd.io, home, approval);
-    if (run_cmd.append_system_prompt) |ap| {
-        if (ctx) |c| {
-            defer alloc.free(c);
-            return try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ c, ap });
-        }
-        return try alloc.dupe(u8, ap);
+    const context = try core.context.loadWithApproval(alloc, run_cmd.io, home, approval);
+    defer if (context) |text| alloc.free(text);
+    var sections: [3][]const u8 = undefined;
+    sections[0] = harness_prompt;
+    var count: usize = 1;
+    if (context) |text| {
+        sections[count] = text;
+        count += 1;
     }
-    return ctx;
+    if (run_cmd.append_system_prompt) |text| {
+        sections[count] = text;
+        count += 1;
+    }
+    return try std.mem.join(alloc, "\n\n", sections[0..count]);
 }
 
 // Remote discovery waits for model interaction or the first inference, after

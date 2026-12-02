@@ -15,6 +15,12 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "README.md",
+        "docs",
+        "examples/plugins/hello.js",
+        "examples/plugins/session-notes.js",
+        "examples/plugins/powerline-footer.js",
+        "examples/plugins/pretty-tools.js",
         "src",
         "vendor",
     },

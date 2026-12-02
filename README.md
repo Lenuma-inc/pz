@@ -108,6 +108,12 @@ Builds read the commit hash from Git and require a Git checkout. Release builds 
 
 ## Run
 
+See the [documentation index](docs/README.md) for configuration, sessions,
+automation, and plugin development. Use `pz --docs` to read this guide
+from the installed binary and `pz --docs=tools` to browse the
+[tool guides](docs/tools/README.md), including their direct CLI topics.
+Use `pz --help` for the list of bundled topics.
+
 ```
 # Canonical state lives under ~/.pz/ and ./.pz/
 pz
@@ -122,7 +128,7 @@ pz resume 123      # specific session ID
 
 # Headless
 pz print "explain this codebase"
-echo '{"prompt":"hello"}' | pz json
+printf '%s\n' 'hello' | pz json
 
 # Run without approval prompts (bash has your filesystem and network access)
 pz print --yolo "Investigate this repository"
@@ -414,8 +420,8 @@ custom headers, `format: "raw"`, or `json_path` bypass API dispatch.
 Use `json_path` to select a dot-separated JSON field, including array indices.
 Use `pattern` for case-insensitive regex matches in extracted text (requires
 `rg`). Use `format: "raw"` for response text without extraction or Python;
-it supports the same line ranges and continuation, and cannot be combined with
-`json_path` or `pattern`. Both modes redact sensitive lines while retaining
+it supports the same line ranges, continuation, and `pattern` filtering.
+Use `json_path` with auto format. Both modes redact sensitive lines while retaining
 surrounding content. A sensitive marker in a minified, single-line response
 still hides that entire line.
 

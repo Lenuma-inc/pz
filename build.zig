@@ -41,6 +41,25 @@ pub fn build(b: *std.Build) void {
 
     const opts_pair = .{ options, test_options };
     addSharedOpt(opts_pair, []const u8, "version", pkg.version);
+    addSharedOpt(opts_pair, []const u8, "user_guide", @embedFile("README.md"));
+    addSharedOpt(opts_pair, []const u8, "sessions_guide", @embedFile("docs/SESSIONS.md"));
+    addSharedOpt(opts_pair, []const u8, "automation_guide", @embedFile("docs/AUTOMATION.md"));
+    addSharedOpt(opts_pair, []const u8, "config_guide", @embedFile("docs/CONFIG.md"));
+    addSharedOpt(opts_pair, []const u8, "workers_guide", @embedFile("docs/tools/WORKERS.md"));
+    addSharedOpt(opts_pair, []const u8, "web_guide", @embedFile("docs/tools/WEB.md"));
+    addSharedOpt(opts_pair, []const u8, "lsp_guide", @embedFile("docs/tools/LSP.md"));
+    addSharedOpt(opts_pair, []const u8, "mcp_guide", @embedFile("docs/tools/MCP.md"));
+    addSharedOpt(opts_pair, []const u8, "tools_guide", @embedFile("docs/tools/README.md"));
+    addSharedOpt(opts_pair, []const u8, "codemode_guide", @embedFile("docs/tools/CODEMODE.md"));
+    addSharedOpt(opts_pair, []const u8, "git_guide", @embedFile("docs/tools/GIT.md"));
+    addSharedOpt(opts_pair, []const u8, "ffmpeg_guide", @embedFile("docs/tools/FFMPEG.md"));
+    addSharedOpt(opts_pair, []const u8, "hashline_guide", @embedFile("docs/tools/HASHLINE.md"));
+    addSharedOpt(opts_pair, []const u8, "plugin_guide", @embedFile("docs/PLUGINS.md"));
+    addSharedOpt(opts_pair, []const u8, "plugin_examples", "# pz plugin examples\n\n" ++
+        "## hello.js (tool, command, and hooks)\n\n```javascript\n" ++ @embedFile("examples/plugins/hello.js") ++ "\n```\n\n" ++
+        "## session-notes.js (state and session events)\n\n```javascript\n" ++ @embedFile("examples/plugins/session-notes.js") ++ "\n```\n\n" ++
+        "## powerline-footer.js (TUI footer)\n\n```javascript\n" ++ @embedFile("examples/plugins/powerline-footer.js") ++ "\n```\n\n" ++
+        "## pretty-tools.js (tool rendering)\n\n```javascript\n" ++ @embedFile("examples/plugins/pretty-tools.js") ++ "\n```\n");
     const vcs_hash = std.mem.trimEnd(u8, b.run(&.{ "git", "rev-parse", "--short=12", "HEAD" }), "\n\r ");
     addSharedOpt(opts_pair, []const u8, "git_hash", vcs_hash);
 

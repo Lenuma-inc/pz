@@ -4,6 +4,9 @@ pz embeds QuickJS-ng. Plugins do not require Node, npm, a separate interpreter,
 or a plugin-host process. Plugins use the native `pz` API. TypeScript, npm packages and general package imports
 are not supported.
 
+Run `pz --docs=examples` for complete examples of tools, commands, hooks,
+session state, TUI footers, and tool renderers.
+
 ## Enable a plugin
 
 Add explicit script paths to `~/.pz/settings.json`, `.pz/settings.json`, or an
@@ -16,7 +19,8 @@ explicit configuration file:
 Relative paths resolve against the process working directory, not the settings
 file. Use absolute paths in global settings when launching from different
 projects. There is no directory scanning, package download or installation at
-startup. Scripts are read in configured order. Restart pz after editing them.
+startup. Scripts are read in configured order. In the TUI, use `/reload`
+between responses to apply script or plugin configuration changes.
 
 `"plugins": false` or `"plugins": []` disables plugins, overriding an earlier
 configuration layer. Without enabled scripts, no JavaScript runtime is created.
