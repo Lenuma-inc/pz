@@ -195,9 +195,15 @@ percentage-based compaction is disabled until a window is configured. Manual
 compaction remains available. Use the limit documented by your model provider,
 not the illustrative value above.
 
-## License
+## Credits and licence
 
-MIT
+- [Pi](https://github.com/earendil-works/pi) — related coding harness.
+- [Oh My Pi](https://github.com/can1357/oh-my-pi) — related coding harness.
+- [OpenCode](https://github.com/anomalyco/opencode) — related coding harness.
+- [ghgrab](https://github.com/abhixdd/ghgrab) — inspiration for the `github` tool's original repository browsing workflow.
+- [ffmpeg-skill](https://github.com/kajisho5/ffmpeg-skill) — inspiration for the `ffmpeg` tool.
+
+`pz` is released under the [MIT licence](LICENSE).
 
 ## Attachments and clipboard
 
@@ -293,7 +299,8 @@ for a slow zoom and pan; `fit_mode` controls whether the image is padded or crop
 audio, and the output is normalized to 1080p H.264/AAC.
 For speed, `start_seconds`
 is source time and optional `duration_seconds` is output time.
-It requires installed `ffmpeg` and `ffprobe`, checks input/output path policy,
+It requires the `ffmpeg` and `ffprobe` executables from [FFmpeg](https://ffmpeg.org/),
+checks input/output path policy,
 limits inputs to 100 MiB and generated outputs to 64 MiB, and never overwrites
 an existing output file. Rendering operations also limit input duration to five
 minutes; slowed output without an explicit duration is also capped at five
