@@ -12,10 +12,16 @@ pub const changelog = build_options.changelog;
 pub const ParseError = Args.ParseError || config.Err;
 
 pub const Run = struct {
+    pub const ConfigSource = struct {
+        parsed: Args.Parsed,
+        env: config.Env,
+    };
+
     io: std.Io,
     mode: Args.Mode,
     prompt: ?[]const u8,
     cfg: config.Config,
+    config_source: ?ConfigSource = null,
     runtime_provider: ?[]const u8 = null,
     runtime_model: ?[]const u8 = null,
     home: ?[]const u8 = null,
@@ -75,6 +81,7 @@ pub fn parse(
             .mode = mode,
             .prompt = parsed.prompt,
             .cfg = cfg,
+            .config_source = .{ .parsed = parsed, .env = env },
             .home = env.home,
             .tmp_dir = env.tmpDir(),
             .state_dir = env.state_dir,

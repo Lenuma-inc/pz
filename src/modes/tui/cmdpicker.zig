@@ -34,7 +34,7 @@ pub const cmds = [_]Cmd{
     .{ .name = "new", .desc = "New session" },
     .{ .name = "provider", .desc = "Set/show provider" },
     .{ .name = "quit", .desc = "Exit" },
-    .{ .name = "reload", .desc = "Reload context" },
+    .{ .name = "reload", .desc = "Reload MCP, LSP, plugins, skills and context" },
     .{ .name = "resume", .desc = "Resume session" },
     .{ .name = "session", .desc = "Session info" },
     .{ .name = "settings", .desc = "Current settings" },

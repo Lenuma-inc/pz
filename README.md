@@ -166,6 +166,9 @@ zig build test
 
 ## Config
 
+In the TUI, run `/reload` between responses to apply changes to MCP and LSP
+settings, plugins, skills, and context files in the active session.
+
 Canonical `pz` state lives under `.pz/`:
 
 - `~/.pz/settings.json` — global defaults

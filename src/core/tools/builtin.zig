@@ -722,6 +722,16 @@ pub const Runtime = struct {
         self.tasks.deinit(self.alloc);
     }
 
+    /// Transfer prepared integrations while keeping the active tool runtime and session state.
+    pub fn replaceIntegrations(self: *Runtime, next: *Runtime) void {
+        std.mem.swap(@TypeOf(self.mcp), &self.mcp, &next.mcp);
+        std.mem.swap(@TypeOf(self.lsp), &self.lsp, &next.lsp);
+        std.mem.swap(@TypeOf(self.plugins), &self.plugins, &next.plugins);
+        std.mem.swap(skill.Cache, &self.skill_cache, &next.skill_cache);
+        self.skills_enabled = next.skills_enabled;
+        self.exa_enabled = next.exa_enabled;
+    }
+
     pub fn deinitResult(self: Runtime, res: tools.Result) void {
         if (!res.out_owned) return;
         for (res.out) |out| {

@@ -8,6 +8,7 @@ const Rule = struct {
 
 const rule_map = std.StaticStringMap(Rule).initComptime(.{
     .{ "ReadFailed", Rule{ .summary = "response stream could not be read; no lower-level cause was provided", .next = "retry; inspect network/proxy logs if this repeats" } },
+    .{ "PolicyChanged", Rule{ .summary = "the active security policy has changed", .next = "restart pz to apply the new policy" } },
     .{ "MissingStop", Rule{ .summary = "provider stream ended before its completion event", .next = "the answer is incomplete; retry the turn" } },
     .{ "HttpChunkTruncated", Rule{ .summary = "HTTP response ended in the middle of a chunk", .next = "check the server/proxy connection and retry the incomplete turn" } },
     .{ "HttpChunkInvalid", Rule{ .summary = "server or proxy returned invalid HTTP chunk framing", .next = "check the proxy/server and retry" } },

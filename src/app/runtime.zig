@@ -1772,20 +1772,16 @@ const ReloadRes = enum {
     empty,
 };
 
-fn reloadContextWithAudit(
+fn reloadWithAudit(
     alloc: std.mem.Allocator,
     sys_prompt: *?[]const u8,
     sys_prompt_owned: *?[]u8,
     audit: *RuntimeCtlAudit,
-    load_fn: *const fn (std.mem.Allocator, std.Io, ?[]const u8) anyerror!?[]u8,
-    approval: ?core.context.Approval,
-    home: ?[]const u8,
+    load_fn: anytype,
+    load_args: anytype,
 ) !ReloadRes {
     try runtimeCtlAudit(audit, alloc, "reload", .cfg, runtimeCfgResName(), null, .start, null, &.{});
-    const next_ctx = (if (approval) |hook|
-        core.context.loadWithApproval(alloc, sys.io, home, hook)
-    else
-        load_fn(alloc, sys.io, home)) catch |err| {
+    const next_ctx = @call(.auto, load_fn, load_args) catch |err| {
         try runtimeCtlAudit(
             audit,
             alloc,
@@ -1826,6 +1822,95 @@ fn reloadContextWithAudit(
     try runtimeCtlAudit(audit, alloc, "reload", .cfg, runtimeCfgResName(), null, .ok, null, &attrs);
     return .empty;
 }
+
+fn configureIntegrations(tools_rt: *core.tools.builtin.Runtime, cfg: config.Config) !void {
+    tools_rt.skills_enabled = cfg.skills;
+    tools_rt.exa_enabled = cfg.exa;
+    if (!tools_rt.sandbox_locked) {
+        try tools_rt.configureLsp(cfg.lsp_json orelse "{}");
+        if (cfg.mcp) try tools_rt.configureMcp(cfg.mcp_servers_json orelse "{}");
+    } else if (cfg.mcp) {
+        if (cfg.mcp_servers_json) |raw| try tools_rt.configureMcp(raw);
+    }
+    if (cfg.plugins_json) |raw| try tools_rt.configurePlugins(raw);
+}
+
+const TuiReload = struct {
+    alloc: std.mem.Allocator,
+    run_cmd: cli.Run,
+    pol: *const RuntimePolicy,
+    tools_rt: *core.tools.builtin.Runtime,
+    ui: *tui_harness.Ui,
+    approval: core.context.Approval,
+
+    fn apply(self: TuiReload, sid: []const u8, model: []const u8, provider: []const u8) !?[]u8 {
+        const alloc = self.alloc;
+        var cmd = self.run_cmd;
+        var new_cfg: ?config.Config = null;
+        defer if (new_cfg) |*cfg| cfg.deinit(alloc);
+        if (cmd.config_source) |source| {
+            new_cfg = try config.discover(alloc, cmd.io, std.Io.Dir.cwd(), source.parsed, source.env);
+            cmd.cfg = new_cfg.?;
+        }
+
+        var policy = try RuntimePolicy.load(alloc, cmd.io, cmd.home);
+        defer policy.deinit();
+        if (policy.enforced() != self.pol.enforced() or !std.mem.eql(u8, policy.hash(), self.pol.hash())) {
+            return error.PolicyChanged;
+        }
+
+        const prompt = try buildSystemPromptWithApproval(alloc, cmd, cmd.home, self.approval);
+        errdefer if (prompt) |value| alloc.free(value);
+        const tools = self.tools_rt;
+        var next = core.tools.builtin.Runtime.init(.{
+            .alloc = alloc,
+            .max_bytes = tools.max_bytes,
+            .tool_mask = tools.tool_mask,
+            .home = cmd.home,
+            .sandbox_locked = tools.sandbox_locked,
+        });
+        defer next.deinit();
+        try configureIntegrations(&next, cmd.cfg);
+
+        if (next.plugins != null) {
+            const payload = try std.json.Stringify.valueAlloc(alloc, .{
+                .sessionId = sid,
+                .model = model,
+                .provider = provider,
+            }, .{});
+            defer alloc.free(payload);
+            if (try next.registry().event(alloc, "session_start", payload)) |reply| alloc.free(reply);
+        }
+        if (tools.plugins != null) {
+            const payload = try std.json.Stringify.valueAlloc(alloc, .{ .sessionId = sid }, .{});
+            defer alloc.free(payload);
+            if (try tools.registry().event(alloc, "session_end", payload)) |reply| alloc.free(reply);
+        }
+
+        tools.replaceIntegrations(&next);
+        self.ui.panels.plugins = tools.pluginFooter();
+        self.ui.tr.plugins = tools.pluginFooter();
+        return prompt;
+    }
+
+    fn run(
+        self: TuiReload,
+        sys_prompt: *?[]const u8,
+        sys_prompt_owned: *?[]u8,
+        audit: *RuntimeCtlAudit,
+        sid: []const u8,
+        model: []const u8,
+        provider: []const u8,
+    ) !void {
+        _ = reloadWithAudit(self.alloc, sys_prompt, sys_prompt_owned, audit, apply, .{ self, sid, model, provider }) catch |err| {
+            const message = try report.cli(self.alloc, "reload", err);
+            defer self.alloc.free(message);
+            try infoTextSafe(self.alloc, self.ui, message);
+            return;
+        };
+        try self.ui.tr.infoText("[MCP, LSP, plugins, skills and context reloaded]");
+    }
+};
 
 pub fn execChild(init: std.process.Init, argv: []const []const u8) !void {
     if (argv.len != 3) return error.InvalidArgs;
@@ -2423,16 +2508,7 @@ fn execWithIoTuiHooks(
         .egress = .{ .egress = .{ .rules = if (pol.enforced()) pol.resolved.doc.rules else &.{.{ .pattern = "runtime/web/*", .effect = .allow }} }, .allow_cross_host = true, .allow_cross_port = true },
     });
     defer tools_rt.deinit();
-    tools_rt.skills_enabled = run_cmd.cfg.skills;
-    tools_rt.exa_enabled = run_cmd.cfg.exa;
-    if (!pol.enforced()) {
-        try tools_rt.configureLsp(run_cmd.cfg.lsp_json orelse "{}");
-        if (run_cmd.cfg.mcp) try tools_rt.configureMcp(run_cmd.cfg.mcp_servers_json orelse "{}");
-    } else if (run_cmd.cfg.mcp) {
-        if (run_cmd.cfg.mcp_servers_json) |raw| try tools_rt.configureMcp(raw);
-    }
-
-    if (run_cmd.cfg.plugins_json) |raw| try tools_rt.configurePlugins(raw);
+    try configureIntegrations(&tools_rt, run_cmd.cfg);
 
     var sid: []u8 = &.{};
     var session_dir_path: ?[]u8 = null;
@@ -3092,6 +3168,14 @@ fn runTui(
         .pause = &watcher.pause_ctl,
         .interactive = is_tty,
     };
+    const reloader = TuiReload{
+        .alloc = alloc,
+        .run_cmd = run_cmd,
+        .pol = pol,
+        .tools_rt = tools_rt,
+        .ui = &ui,
+        .approval = context_approval.hook(),
+    };
     var prompt_approver_impl = HookApprover{
         .alloc = alloc,
         .hook = &prompt_ask_ctx.ask_hook,
@@ -3225,11 +3309,7 @@ fn runTui(
             try showCost(alloc, &ui);
         }
         if (cmd == .reload) {
-            const reloaded = try reloadContextWithAudit(alloc, &sys_prompt, &sys_prompt_owned, &ctl_audit, core.context.load, context_approval.hook(), home);
-            switch (reloaded) {
-                .loaded => try ui.tr.infoText("[context reloaded]"),
-                .empty => try ui.tr.infoText("[context reloaded (no files)]"),
-            }
+            try reloader.run(&sys_prompt, &sys_prompt_owned, &ctl_audit, sid.*, model, provider_label);
         }
         if (cmd == .resumed) {
             _ = try resume_ctx.restore(sid.*);
@@ -3683,10 +3763,10 @@ fn runTui(
                                 continue;
                             }
                             if (cmd == .reload) {
-                                const reloaded = try reloadContextWithAudit(alloc, &sys_prompt, &sys_prompt_owned, &ctl_audit, core.context.load, context_approval.hook(), home);
-                                switch (reloaded) {
-                                    .loaded => try ui.tr.infoText("[context reloaded]"),
-                                    .empty => try ui.tr.infoText("[context reloaded (no files)]"),
+                                if (live_turn.isRunning()) {
+                                    try ui.tr.infoText("Wait for the current response to finish before reloading.");
+                                } else {
+                                    try reloader.run(&sys_prompt, &sys_prompt_owned, &ctl_audit, sid.*, model, provider_label);
                                 }
                                 try ui.draw(out);
                                 continue;
@@ -4249,7 +4329,7 @@ fn runTui(
                 continue;
             }
             if (cmd == .reload) {
-                _ = try reloadContextWithAudit(alloc, &sys_prompt, &sys_prompt_owned, &ctl_audit, core.context.load, context_approval.hook(), home);
+                try reloader.run(&sys_prompt, &sys_prompt_owned, &ctl_audit, sid.*, model, provider_label);
                 try ui.draw(out);
                 cmd_ct += 1;
                 continue;
@@ -5469,7 +5549,7 @@ fn handleSlashCommand(
                 \\  /tree              List sessions
                 \\  /fork [id]         Fork session
                 \\  /compact           Compact session
-                \\  /reload            Reload context files
+                \\  /reload            Reload MCP, LSP, plugins, skills and context
                 \\  /login             Login (OAuth/API key)
                 \\  /logout            Logout
                 \\  /changelog         What's new
@@ -11713,6 +11793,38 @@ test "runtime tui slash commands execute without prompt turns" {
     try std.testing.expect(std.mem.indexOf(u8, written, "new session") != null);
 }
 
+test "tui reload applies edited MCP and LSP settings in the current session" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(home);
+    const settings = try std.fs.path.join(alloc, &.{ home, "settings.json" });
+    defer alloc.free(settings);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"mcp\":false}" });
+    var cmd = try cli.parse(alloc, io, std.Io.Dir.cwd(), &.{ "--config", settings, "--mode", "tui" }, .{ .home = home });
+    defer cmd.deinit(alloc);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{\"mcpServers\":{\"reload-probe\":{\"command\":\"unused\",\"enabled\":false}},\"lsp\":false}",
+    });
+    var input: std.Io.Reader = .fixed("/session\n/reload\n/mcp list\n/lsp list\n/session\n/quit\n");
+    var output = std.Io.Writer.Allocating.init(alloc);
+    defer output.deinit();
+    const sid = try execWithIo(alloc, cmd.run, &input, &output.writer);
+    defer alloc.free(sid);
+
+    const written = output.written();
+    try std.testing.expect(std.mem.indexOf(u8, written, "reload-probe") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "LSP not initialized.") != null);
+    const id_line = try std.fmt.allocPrint(alloc, "ID:   {s}", .{sid});
+    defer alloc.free(id_line);
+    try std.testing.expect(std.mem.count(u8, written, id_line) >= 2);
+}
+
 test "discoverSkills returns skill metadata with source" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14631,7 +14743,7 @@ test "runtime reload audit snapshots start success and failure" {
     var sys_prompt_owned: ?[]u8 = null;
     defer if (sys_prompt_owned) |buf| std.testing.allocator.free(buf);
 
-    const loaded = try reloadContextWithAudit(
+    const loaded = try reloadWithAudit(
         std.testing.allocator,
         &sys_prompt,
         &sys_prompt_owned,
@@ -14641,12 +14753,11 @@ test "runtime reload audit snapshots start success and failure" {
                 return try alloc.dupe(u8, "ctx a");
             }
         }.f,
-        null,
-        null,
+        .{ std.testing.allocator, std.testing.io, @as(?[]const u8, null) },
     );
     try std.testing.expectEqual(ReloadRes.loaded, loaded);
 
-    const empty = try reloadContextWithAudit(
+    const empty = try reloadWithAudit(
         std.testing.allocator,
         &sys_prompt,
         &sys_prompt_owned,
@@ -14656,14 +14767,13 @@ test "runtime reload audit snapshots start success and failure" {
                 return null;
             }
         }.f,
-        null,
-        null,
+        .{ std.testing.allocator, std.testing.io, @as(?[]const u8, null) },
     );
     try std.testing.expectEqual(ReloadRes.empty, empty);
 
     try std.testing.expectError(
         error.AccessDenied,
-        reloadContextWithAudit(
+        reloadWithAudit(
             std.testing.allocator,
             &sys_prompt,
             &sys_prompt_owned,
@@ -14673,8 +14783,7 @@ test "runtime reload audit snapshots start success and failure" {
                     return error.AccessDenied;
                 }
             }.f,
-            null,
-            null,
+            .{ std.testing.allocator, std.testing.io, @as(?[]const u8, null) },
         ),
     );
 
@@ -14889,7 +14998,7 @@ test "UX8 walkthrough: bg run spawns job, bg list shows it, bg show shows detail
     var sys_prompt_owned: ?[]u8 = null;
     defer if (sys_prompt_owned) |buf| std.testing.allocator.free(buf);
 
-    const res = try reloadContextWithAudit(
+    const res = try reloadWithAudit(
         std.testing.allocator,
         &sys_prompt,
         &sys_prompt_owned,
@@ -14899,8 +15008,7 @@ test "UX8 walkthrough: bg run spawns job, bg list shows it, bg show shows detail
                 return try alloc.dupe(u8, "refreshed context");
             }
         }.f,
-        null,
-        null,
+        .{ std.testing.allocator, std.testing.io, @as(?[]const u8, null) },
     );
     try std.testing.expectEqual(ReloadRes.loaded, res);
     try std.testing.expectEqualStrings("refreshed context", sys_prompt.?);
