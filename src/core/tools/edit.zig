@@ -48,7 +48,7 @@ pub const Handler = struct {
         if (args.anchors != null and args.all) return error.InvalidArgs;
 
         // Open once so validation and writing target the same inode.
-        var file = path_guard.openFileApproved(args.path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }, call.config_approved) catch |err| {
+        var file = path_guard.openFileWithGrant(args.path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }, call.config_approved, call.external_write_approved) catch |err| {
             return shared.mapFsErr(err);
         };
         defer file.close(sys.io);

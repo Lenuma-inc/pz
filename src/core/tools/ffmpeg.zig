@@ -89,7 +89,7 @@ pub fn run(alloc: std.mem.Allocator, max_bytes: usize, call: tools.Call) !tools.
     };
     if (args.output) |output| {
         defer alloc.free(data);
-        var file = try path_guard.createFile(output, .{ .exclusive = true });
+        var file = try path_guard.createFileWithGrant(output, .{ .exclusive = true }, false, call.external_write_approved);
         defer file.close(sys.io);
         try file.writeStreamingAll(sys.io, data);
         const verified = try video.processAlloc(alloc, "inspect", output, null, 0, null, false, "jpg", "original", "contain", "h264", "mp3", "clockwise", 1, 0, 0, 0, 0, false, "none");

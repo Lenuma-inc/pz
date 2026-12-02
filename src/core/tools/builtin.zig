@@ -753,7 +753,7 @@ pub const Runtime = struct {
                 .kind = .write,
                 .spec = .{
                     .kind = .write,
-                    .desc = "Write file contents. For agent config files under .pz, invoke this tool directly; the harness requests config approval before modification. No escalation parameter or separate ask call is needed. Preserve existing settings; prefer edit for existing files.",
+                    .desc = "Write file contents. Writes outside the workspace and /tmp, and changes to agent config files under .pz, require approval. Invoke this tool directly to trigger the prompt; no escalation parameter or separate ask call is needed. Preserve existing settings; prefer edit for existing files.",
                     .params = write_params[0..],
                     .out = .{
                         .max_bytes = @intCast(self.max_bytes),
@@ -785,7 +785,7 @@ pub const Runtime = struct {
                 .kind = .edit,
                 .spec = .{
                     .kind = .edit,
-                    .desc = "Replace an exact text fragment in a file; read only the relevant line range first, not the whole file. Returns a diff capped at 4 KiB with truncation metadata. For agent config files under .pz, invoke this tool directly; the harness requests config approval before modification. No escalation parameter or separate ask call is needed.",
+                    .desc = "Replace an exact text fragment in a file; read only the relevant line range first, not the whole file. Returns a diff capped at 4 KiB with truncation metadata. Writes outside the workspace and /tmp, and changes to agent config files under .pz, require approval. Invoke this tool directly to trigger the prompt; no escalation parameter or separate ask call is needed.",
                     .params = edit_params[0..],
                     .out = .{
                         .max_bytes = @intCast(self.max_bytes),
@@ -912,7 +912,7 @@ pub const Runtime = struct {
             .{
                 .name = "patch",
                 .kind = .patch,
-                .spec = .{ .kind = .patch, .desc = "Apply a unified diff to one explicit file", .params = &patch_params, .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 2000, .destructive = true },
+                .spec = .{ .kind = .patch, .desc = "Apply a unified diff to one explicit file. Writes outside the workspace and /tmp, and changes to agent config files under .pz, prompt for approval.", .params = &patch_params, .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 2000, .destructive = true },
                 .dispatch = &self.dispatch,
             },
             .{
@@ -936,7 +936,7 @@ pub const Runtime = struct {
             .{
                 .name = "ffmpeg",
                 .kind = .ffmpeg,
-                .spec = .{ .kind = .ffmpeg, .desc = "Local video utility: inspect metadata, verify full decoding, extract thumbnails, trim, fit or crop video, resize to exact dimensions, create an MP4 clip from an image with optional Ken Burns motion, join two clips, convert codecs, create GIFs, extract audio, normalize loudness to -14 LUFS, rotate/mirror, change speed, or mute. Fixed operations; inputs up to 100 MiB/5 minutes, outputs up to 64 MiB, never overwrite.", .params = &ffmpeg_params, .schema_json = ffmpeg_schema, .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 300000, .destructive = true },
+                .spec = .{ .kind = .ffmpeg, .desc = "Local video utility: inspect metadata, verify full decoding, extract thumbnails, trim, fit or crop video, resize to exact dimensions, create an MP4 clip from an image with optional Ken Burns motion, join two clips, convert codecs, create GIFs, extract audio, normalize loudness to -14 LUFS, rotate/mirror, change speed, or mute. Fixed operations; inputs up to 100 MiB/5 minutes, outputs up to 64 MiB, never overwrite. Output outside the workspace and /tmp prompts for approval.", .params = &ffmpeg_params, .schema_json = ffmpeg_schema, .out = .{ .max_bytes = @intCast(self.max_bytes), .stream = false }, .timeout_ms = 300000, .destructive = true },
                 .dispatch = &self.dispatch,
             },
         };

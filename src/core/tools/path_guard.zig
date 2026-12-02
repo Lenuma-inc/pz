@@ -114,7 +114,11 @@ pub fn openFile(path: []const u8, flags: Dir.OpenFileOptions) !File {
 }
 
 pub fn openFileApproved(path: []const u8, flags: Dir.OpenFileOptions, approved: bool) !File {
-    const rel = try relPath(path, flags.mode != .read_only and !(approved and @import("../agent_config.zig").isPath(path)));
+    return openFileWithGrant(path, flags, approved, false);
+}
+
+pub fn openFileWithGrant(path: []const u8, flags: Dir.OpenFileOptions, config_approved: bool, external_write_approved: bool) !File {
+    const rel = try relPath(path, flags.mode != .read_only and !allowsExternalWrite(path, config_approved, external_write_approved));
     if (rel.len == 0) return error.FileNotFound;
 
     var parent = try openParentDir(rel);
@@ -148,7 +152,11 @@ pub fn createFile(path: []const u8, flags: Dir.CreateFileOptions) !File {
 }
 
 pub fn createFileApproved(path: []const u8, flags: Dir.CreateFileOptions, approved: bool) !File {
-    const rel = try relPath(path, !(approved and @import("../agent_config.zig").isPath(path)));
+    return createFileWithGrant(path, flags, approved, false);
+}
+
+pub fn createFileWithGrant(path: []const u8, flags: Dir.CreateFileOptions, config_approved: bool, external_write_approved: bool) !File {
+    const rel = try relPath(path, !allowsExternalWrite(path, config_approved, external_write_approved));
     if (rel.len == 0) return error.FileNotFound;
 
     var parent = try openParentDir(rel);
@@ -212,7 +220,30 @@ fn fstatatNoFollow(dir_fd: posix.fd_t, name: []const u8) !File.Stat {
     return (Dir{ .handle = dir_fd }).statFile(sys.io, name, .{ .follow_symlinks = false });
 }
 
+fn allowsExternalWrite(path: []const u8, config_approved: bool, external_write_approved: bool) bool {
+    return if (@import("../agent_config.zig").isPath(path)) config_approved else external_write_approved;
+}
+
+/// Only the workspace boundary is approvable; descriptor-based path checks
+/// and operating-system permissions remain in force after approval.
+pub fn needsExternalWriteApproval(path: []const u8) !bool {
+    var parts = std.fs.path.componentIterator(path);
+    while (parts.next()) |part| if (isDotDot(part.name)) return false;
+    _ = workspaceRelativePath(path, true) catch |err| switch (err) {
+        error.OutsideWorkspace => return true,
+        else => return err,
+    };
+    return false;
+}
+
 fn relPath(path: []const u8, write: bool) ![]const u8 {
+    return workspaceRelativePath(path, write) catch |err| switch (err) {
+        error.OutsideWorkspace => error.AccessDenied,
+        else => err,
+    };
+}
+
+fn workspaceRelativePath(path: []const u8, write: bool) ![]const u8 {
     if (!write) return path;
     if (!std.fs.path.isAbsolute(path)) return path;
     if (std.mem.startsWith(u8, path, "/tmp/")) return path;
@@ -221,10 +252,10 @@ fn relPath(path: []const u8, write: bool) ![]const u8 {
     const root_len = try Dir.cwd().realPathFile(sys.io, ".", &root_buf);
     const root = root_buf[0..root_len];
 
-    if (path.len < root.len) return error.AccessDenied;
-    if (!std.mem.eql(u8, path[0..root.len], root)) return error.AccessDenied;
+    if (path.len < root.len) return error.OutsideWorkspace;
+    if (!std.mem.eql(u8, path[0..root.len], root)) return error.OutsideWorkspace;
     if (path.len == root.len) return "";
-    if (!std.fs.path.isSep(path[root.len])) return error.AccessDenied;
+    if (!std.fs.path.isSep(path[root.len])) return error.OutsideWorkspace;
 
     var rel = path[root.len..];
     while (rel.len > 0 and std.fs.path.isSep(rel[0])) rel = rel[1..];
@@ -740,4 +771,12 @@ test "approved config writes outside workspace keep ordinary paths confined" {
     const ordinary = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(config).?, "ordinary" });
     defer alloc.free(ordinary);
     try std.testing.expectError(error.AccessDenied, createFileApproved(ordinary, .{}, true));
+    try std.testing.expectError(error.AccessDenied, createFileWithGrant(path, .{}, false, true));
+    try std.testing.expect(try needsExternalWriteApproval(ordinary));
+    file = try createFileWithGrant(ordinary, .{ .exclusive = true }, false, true);
+    file.close(sys.io);
+    try std.testing.expectError(error.AccessDenied, openFile(ordinary, .{ .mode = .write_only }));
+    file = try openFileWithGrant(ordinary, .{ .mode = .write_only }, false, true);
+    file.close(sys.io);
+    try std.testing.expectError(error.AccessDenied, createFileWithGrant("../escape", .{}, false, true));
 }

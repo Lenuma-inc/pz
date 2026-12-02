@@ -2766,16 +2766,18 @@ const HookApprover = struct {
 
         const summary = try approvalSummaryFromKeyAlloc(self.alloc, key);
         defer self.alloc.free(summary);
-        const question = if (config_change) try self.alloc.dupe(u8, key.cmd) else try std.fmt.allocPrint(
-            self.alloc,
-            "Run {s}? This action was derived from untrusted input.",
-            .{summary},
-        );
+        const question = if (config_change)
+            try self.alloc.dupe(u8, key.cmd)
+        else if (key.external_write)
+            try std.fmt.allocPrint(self.alloc, "Allow {s} outside the workspace for this call only?", .{summary})
+        else
+            try std.fmt.allocPrint(self.alloc, "Run {s}? This action was derived from untrusted input.", .{summary});
         defer self.alloc.free(question);
 
+        const one_shot = config_change or key.external_write;
         const options = [_]core.tools.Call.AskArgs.Option{
-            .{ .label = if (config_change) "Deny" else "Approve" },
-            .{ .label = if (config_change) "Approve this exact change" else "Deny" },
+            .{ .label = if (one_shot) "Deny" else "Approve" },
+            .{ .label = if (config_change) "Approve this exact change" else if (one_shot) "Approve once" else "Deny" },
         };
         const questions = [_]core.tools.Call.AskArgs.Question{
             .{
@@ -2798,8 +2800,8 @@ const HookApprover = struct {
 
         if (parsed.value.cancelled) return error.ApprovalDenied;
         if (parsed.value.answers.len == 0) return error.ApprovalDenied;
-        if (parsed.value.answers[0].index != @as(usize, if (config_change) 1 else 0)) return error.ApprovalDenied;
-        if (!config_change) try self.cache.add(key);
+        if (parsed.value.answers[0].index != @as(usize, if (one_shot) 1 else 0)) return error.ApprovalDenied;
+        if (!one_shot) try self.cache.add(key);
     }
 };
 
@@ -2828,6 +2830,16 @@ fn approvalSummaryFromKeyAlloc(alloc: std.mem.Allocator, key: core.loop.CmdCache
             });
             defer parsed.deinit();
             break :blk std.fmt.allocPrint(alloc, "edit {s}", .{parsed.value.path});
+        },
+        .patch => blk: {
+            const parsed = try std.json.parseFromSlice(core.tools.Call.PatchArgs, alloc, key.cmd, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            break :blk core.loop.approvalSummaryAlloc(alloc, .patch, .{ .patch = parsed.value });
+        },
+        .ffmpeg => blk: {
+            const parsed = try std.json.parseFromSlice(core.tools.Call.FfmpegArgs, alloc, key.cmd, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            break :blk core.loop.approvalSummaryAlloc(alloc, .ffmpeg, .{ .ffmpeg = parsed.value });
         },
         .web => blk: {
             var parsed = try std.json.parseFromSlice(core.tools.Call.WebArgs, alloc, key.cmd, .{

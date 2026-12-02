@@ -163,6 +163,7 @@ pub const CmdCache = struct {
     alloc: std.mem.Allocator,
 
     pub const Key = struct {
+        external_write: bool = false,
         tool: tools.Kind,
         cmd: []const u8,
         loc: Loc,
@@ -1937,7 +1938,7 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
         }
         break :blk false;
     };
-    noteApproval(opts, entry.kind, entry.spec.destructive and !ast_preview and !local_read, tc, parsed_args) catch |approval_err| switch (approval_err) {
+    const file_grant = noteApproval(opts, entry.kind, entry.spec.destructive and !ast_preview and !local_read, tc, parsed_args) catch |approval_err| switch (approval_err) {
         error.ApprovalRequired, error.ApprovalDenied => {
             const summary = try approvalSummaryAlloc(opts.alloc, entry.kind, parsed_args);
             defer opts.alloc.free(summary);
@@ -1963,14 +1964,9 @@ fn runTool(opts: Opts, incoming_tc: providers.ToolCall, image_out: *?providers.I
     else
         null;
 
-    const config_approved = switch (entry.kind) {
-        .write => agent_config.isPath(parsed_args.write.path),
-        .edit => agent_config.isPath(parsed_args.edit.path),
-        .patch => agent_config.isPath(parsed_args.patch.path),
-        else => false,
-    };
     const call: tools.Call = .{
-        .config_approved = config_approved and opts.approver != null,
+        .config_approved = file_grant == .config,
+        .external_write_approved = file_grant == .external_write,
         .codemode_child = opts.codemode_child,
         .session_id = opts.sid,
         .id = tc.id,
@@ -2255,42 +2251,52 @@ fn runCodemode(opts: Opts, tc: providers.ToolCall) !tools.Result {
     return result;
 }
 
+const FileGrant = enum { none, config, external_write };
+
 fn noteApproval(
     opts: Opts,
     kind: tools.Kind,
     destructive: bool,
     tc: providers.ToolCall,
     parsed_args: tools.Call.Args,
-) !void {
-    const config_path: ?[]const u8 = switch (kind) {
+) !FileGrant {
+    const output_path: ?[]const u8 = switch (kind) {
         .write => parsed_args.write.path,
         .edit => parsed_args.edit.path,
         .patch => parsed_args.patch.path,
+        .ffmpeg => parsed_args.ffmpeg.output,
         else => null,
     };
-    if (config_path) |path| {
-        if (agent_config.isPath(path)) {
+    if (output_path) |path| {
+        const grant: FileGrant = if (agent_config.isPath(path))
+            (if (kind == .ffmpeg) .none else .config)
+        else if (try @import("tools/path_guard.zig").needsExternalWriteApproval(path))
+            .external_write
+        else
+            .none;
+        if (grant != .none) {
             const approver = opts.approver orelse return error.ApprovalRequired;
             const cwd = try std.process.currentPathAlloc(sys.io, opts.alloc);
             defer opts.alloc.free(cwd);
-            // Config changes require a fresh decision, independent of tool caches.
+            // Neither a shell approval nor a cached tool approval can grant file access.
             try approver.check(.{
+                .external_write = grant == .external_write,
                 .tool = kind,
                 .cmd = tc.args,
                 .loc = if (opts.approval) |ctx| ctx.loc else .{ .cwd = cwd },
                 .policy = if (opts.approval) |ctx| ctx.policy else .{ .version = 0 },
                 .life = .{ .session = opts.sid },
             }, false);
-            return;
+            return grant;
         }
     }
-    if (opts.auto_approve and opts.approval == null) return;
+    if (opts.auto_approve and opts.approval == null) return .none;
     const needs_approval = switch (kind) {
         .web => tools.web.requiresEscalationApproval(parsed_args.web),
         else => destructive,
     };
-    if (!needs_approval) return;
-    const ctx = opts.approval orelse return;
+    if (!needs_approval) return .none;
+    const ctx = opts.approval orelse return .none;
     // Different external tools must never share an approval for identical arguments.
     const mcp_command = if (kind == .mcp) try std.fmt.allocPrint(opts.alloc, "{s}\n{s}", .{ tc.name, tc.args }) else null;
     defer if (mcp_command) |s| opts.alloc.free(s);
@@ -2302,9 +2308,10 @@ fn noteApproval(
         .life = .{ .session = opts.sid },
     };
     const cached = if (opts.cmd_cache) |cache| cache.containsAt(key, nowMs(opts)) else false;
-    if (cached) return;
+    if (cached) return .none;
     const approver = opts.approver orelse return error.ApprovalRequired;
     try approver.check(key, false);
+    return .none;
 }
 
 pub fn approvalSummaryAlloc(
@@ -7374,14 +7381,18 @@ test "Responses stream failure clears abort callback before teardown" {
     try @import("../test/helpers.zig").expectSnapText(@src(), "cleared=true cancels=0", snap);
 }
 
-test "agent config changes require fresh approval without policy" {
+test "config changes and external file writes require fresh approval without policy" {
     const a = std.testing.allocator;
     const Check = struct {
         approver: Approver = .{ .vt = &Approver.Bind(@This(), check).vt },
         calls: usize = 0,
         yes: bool = false,
-        fn check(self: *@This(), _: CmdCache.Key, cached: bool) !void {
+        expected_kind: tools.Kind = .write,
+        expected_external: bool = false,
+        fn check(self: *@This(), key: CmdCache.Key, cached: bool) !void {
             try std.testing.expect(!cached);
+            try std.testing.expectEqual(self.expected_kind, key.tool);
+            try std.testing.expectEqual(self.expected_external, key.external_write);
             self.calls += 1;
             if (!self.yes) return error.ApprovalDenied;
         }
@@ -7389,23 +7400,34 @@ test "agent config changes require fresh approval without policy" {
     var checker = Check{};
     // noteApproval must not access provider, store, registry or mode.
     var opts = Opts{ .alloc = a, .sid = "config", .prompt = "", .model = "m", .provider = undefined, .store = undefined, .reg = undefined, .mode = undefined };
-    const cases = [_]struct { kind: tools.Kind, args: tools.Call.Args }{
+    const cases = [_]struct { kind: tools.Kind, args: tools.Call.Args, grant: FileGrant = .config }{
         .{ .kind = .write, .args = .{ .write = .{ .path = ".pz/settings.json", .text = "new" } } },
         .{ .kind = .edit, .args = .{ .edit = .{ .path = "/home/user/.pz/settings.json", .old = "old", .new = "new" } } },
         .{ .kind = .patch, .args = .{ .patch = .{ .path = "./.pz/settings.json", .patch = "patch" } } },
+        .{ .kind = .write, .grant = .external_write, .args = .{ .write = .{ .path = "/etc/pz-test", .text = "new" } } },
+        .{ .kind = .edit, .grant = .external_write, .args = .{ .edit = .{ .path = "/etc/pz-test", .old = "old", .new = "new" } } },
+        .{ .kind = .patch, .grant = .external_write, .args = .{ .patch = .{ .path = "/etc/pz-test", .patch = "patch" } } },
+        .{ .kind = .ffmpeg, .grant = .external_write, .args = .{ .ffmpeg = .{ .op = .thumbnail, .input = "video.mp4", .output = "/etc/pz-test.png" } } },
     };
+    opts.auto_approve = true;
     for (cases) |case| {
-        const tc: providers.ToolCall = .{ .id = "config", .name = @tagName(case.kind), .args = "{}" };
+        const tc: providers.ToolCall = .{ .id = "file-approval", .name = @tagName(case.kind), .args = "{}" };
+        checker.expected_kind = case.kind;
+        checker.expected_external = case.grant == .external_write;
         opts.approver = null;
         try std.testing.expectError(error.ApprovalRequired, noteApproval(opts, case.kind, true, tc, case.args));
         opts.approver = &checker.approver;
         checker.yes = false;
         try std.testing.expectError(error.ApprovalDenied, noteApproval(opts, case.kind, true, tc, case.args));
         checker.yes = true;
-        try noteApproval(opts, case.kind, true, tc, case.args);
-        try noteApproval(opts, case.kind, true, tc, case.args);
+        try std.testing.expectEqual(case.grant, try noteApproval(opts, case.kind, true, tc, case.args));
+        try std.testing.expectEqual(case.grant, try noteApproval(opts, case.kind, true, tc, case.args));
     }
-    try std.testing.expectEqual(@as(usize, 9), checker.calls);
+    const tc: providers.ToolCall = .{ .id = "ordinary-write", .name = "write", .args = "{}" };
+    for ([_][]const u8{ "local.txt", "/tmp/pz-test", "/etc/../etc/pz-test" }) |path| {
+        try std.testing.expectEqual(FileGrant.none, try noteApproval(opts, .write, true, tc, .{ .write = .{ .path = path, .text = "new" } }));
+    }
+    try std.testing.expectEqual(cases.len * 3, checker.calls);
 }
 
 test "compaction checkpoint replays as untrusted assistant memory" {

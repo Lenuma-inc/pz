@@ -108,6 +108,7 @@ pub const Call = struct {
     codemode_child: bool = false,
     session_id: ?[]const u8 = null,
     config_approved: bool = false,
+    external_write_approved: bool = false,
     id: []const u8,
     kind: Kind,
     args: Args,
