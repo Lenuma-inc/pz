@@ -383,6 +383,27 @@ Oversized lines split at UTF-8 boundaries. Both modes download at most 4 MiB;
 the output budget is applied after line selection. Auto extraction
 requires `python3` (standard library only).
 
+For plain HTTPS reads, `web` can use structured sources instead of page HTML:
+
+- **Packages:** npm, PyPI, crates.io, Hex, Hackage, NuGet, Maven Central,
+  RubyGems, Packagist, pub.dev, Go modules, and ALT Linux source packages.
+  Package cards show the version, registry source link, and a summary or licence
+  where available. ALT Linux package pages use the public ALTRepo API; see
+  [python3-module-altrepo](https://altlinux.space/fiersik/python3-module-altrepo)
+  for the Python client.
+- **ALT Linux build tasks:** individual girar task links use the public
+  [Taskoteka](https://altlinux.space/rider/taskoteka) API for task state, owner,
+  target repository, and subtasks.
+- **Forums:** Stack Overflow questions and top-voted answers, Reddit threads,
+  and Hacker News items. The API view includes up to 12 answers or top-level
+  comments when available.
+- **Documentation:** MDN uses prose from the page's `index.json`. Read the Docs
+  and docs.rs use site-specific HTML content selection. The Markdown extractor
+  resolves relative links against the source page.
+
+If an API cannot be used, `web` reads the original page instead. Requests with
+custom headers, `format: "raw"`, or `json_path` bypass API dispatch.
+
 Use `json_path` to select a dot-separated JSON field, including array indices.
 Use `pattern` for case-insensitive regex matches in extracted text (requires
 `rg`). Use `format: "raw"` for response text without extraction or Python;

@@ -34,6 +34,7 @@ pub const Request = struct {
     headers: []const Header = &.{},
     body: ?[]const u8 = null,
     follow_redirects: bool = true,
+    decode_content: bool = false,
     max_redirects: u8 = 5,
     format: enum { auto, raw } = .auto,
     json_path: ?[]const u8 = null,
@@ -753,6 +754,7 @@ pub fn fetchAlloc(alloc: std.mem.Allocator, req: Request, policy: RedirectPolicy
             target,      "--connect-timeout",  connect_s,  "--max-time",   total_s,
             "--request", @tagName(cur.method),
         });
+        if (cur.decode_content) try argv.append(ar, "--compressed");
         if (cur.method == .HEAD) try argv.append(ar, "--head");
         for (cur.headers) |hdr| {
             if (hdr.name.len == 0 or std.mem.indexOfAny(u8, hdr.value, "\r\n") != null) return error.InvalidHeader;

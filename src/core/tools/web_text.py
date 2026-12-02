@@ -5,7 +5,7 @@ import sys
 import subprocess
 import re
 import xml.etree.ElementTree as ET
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from html.parser import HTMLParser
 
 LIMIT = 4 * 1024 * 1024
@@ -19,6 +19,10 @@ class Text(HTMLParser):
     def __init__(self, base=''):
         super().__init__(convert_charrefs=True)
         self.base = base
+        host = urlsplit(base).hostname or ''
+        self.doc_site = ('rustdoc' if host == 'docs.rs' else 'sphinx'
+                         if host in {'readthedocs.io', 'readthedocs.org'}
+                         or host.endswith(('.readthedocs.io', '.readthedocs.org')) else None)
         self.parts = []
         self.stack = []
         self.regions = []
@@ -47,6 +51,10 @@ class Text(HTMLParser):
             explicit_body = attrs.get('itemprop') == 'articleBody' or bool(classes & {'article-formatted-body', 'tm-article-body'})
             article_body = bool(classes & {'entry-content', 'post-content', 'article-content'})
             priority = 5 if explicit_body else 4 if article_body else 3 if tag == 'main' or attrs.get('role') == 'main' else 2 if attrs.get('id') in {'content', 'main-content', 'main_content'} else 1 if tag == 'article' or attrs.get('itemprop') == 'articleBody' else 0
+            if self.doc_site == 'rustdoc' and (attrs.get('id') == 'main-content' or 'rustdoc' in classes and tag == 'main'):
+                priority = 6
+            if self.doc_site == 'sphinx' and (attrs.get('role') == 'main' or 'bd-article' in classes or 'document' in classes):
+                priority = 6
             # Keep a bounded set of unlabelled containers for conservative
             # article scoring when semantic markup is absent or too broad.
             if priority or (tag in {'div', 'section'} and len(self.regions) < 256):

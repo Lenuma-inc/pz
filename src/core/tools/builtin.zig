@@ -18,6 +18,7 @@ const path_guard = @import("path_guard.zig");
 const skill = @import("skill.zig");
 const web = @import("web.zig");
 const web_text = @import("web_text.zig");
+const web_sites = @import("web_sites.zig");
 const patch = @import("patch.zig");
 const todo = @import("todo.zig");
 const github = @import("github.zig");
@@ -1682,9 +1683,15 @@ pub const Runtime = struct {
 
         if (req.format == .raw and req.json_path != null) return error.InvalidArgs;
         if (req.from_line == 0 or (req.to_line != null and req.to_line.? < req.from_line)) return error.InvalidArgs;
-        const response = try web.fetchAlloc(self.alloc, req, self.egress, 4 * 1024 * 1024);
+        const structured = try web_sites.fetch(self.alloc, req, self.egress);
+        const response: web.Fetch = if (structured) |body|
+            .{ .status = 200, .body = body }
+        else
+            try web.fetchAlloc(self.alloc, req, self.egress, 4 * 1024 * 1024);
         defer self.alloc.free(response.body);
-        const body = try web_text.extractAlloc(self.alloc, response.body, req);
+        var extract_req = req;
+        if (structured != null) extract_req.format = .raw; // Already Markdown; still apply pattern filtering.
+        const body = try web_text.extractAlloc(self.alloc, response.body, extract_req);
         defer self.alloc.free(body);
         const redacted = try web_text.redactAlloc(self.alloc, body);
         defer self.alloc.free(redacted);
