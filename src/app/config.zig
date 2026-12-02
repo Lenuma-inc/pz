@@ -315,9 +315,15 @@ pub fn discover(
         .mode = .tui,
         .model = try alloc.dupe(u8, model_default),
         .provider = try alloc.dupe(u8, provider_default),
-        .session_dir = try alloc.dupe(u8, session_dir_default),
+        .session_dir = try alloc.dupe(u8, ""),
     };
     errdefer out.deinit(alloc);
+
+    if (validateHome(env.home)) |home| {
+        const session_dir = try std.fs.path.join(alloc, &.{ home, session_dir_default });
+        alloc.free(out.session_dir);
+        out.session_dir = session_dir;
+    }
 
     const cwd = try dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(cwd);
@@ -704,7 +710,7 @@ test "config uses defaults when no sources are present" {
     try std.testing.expect(cfg.mode == .tui);
     try std.testing.expectEqualStrings(model_default, cfg.model);
     try std.testing.expectEqualStrings(provider_default, cfg.provider);
-    try std.testing.expectEqualStrings(session_dir_default, cfg.session_dir);
+    try std.testing.expectEqualStrings("", cfg.session_dir);
     try std.testing.expect(cfg.theme == null);
     try std.testing.expect(cfg.provider_cmd == null);
     try std.testing.expect(cfg.ca_file == null);
@@ -1099,6 +1105,26 @@ test "config cli --models overrides file models" {
     try std.testing.expectEqualStrings("cli-model", cfg.enabled_models.?[0]);
 }
 
+test "default session directory is shared across working directories" {
+    var first = std.testing.tmpDir(.{});
+    defer first.cleanup();
+    var second = std.testing.tmpDir(.{});
+    defer second.cleanup();
+
+    const alloc = std.testing.allocator;
+    const home = try first.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(home);
+    const expected = try std.fs.path.join(alloc, &.{ home, ".pz", "sessions" });
+    defer alloc.free(expected);
+
+    const parsed = try args.parse(&.{});
+    for ([_]std.Io.Dir{ first.dir, second.dir }) |dir| {
+        var cfg = try discover(alloc, std.testing.io, dir, parsed, .{ .home = home });
+        defer cfg.deinit(alloc);
+        try std.testing.expectEqualStrings(expected, cfg.session_dir);
+    }
+}
+
 test "config works with null HOME (env isolation)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1112,7 +1138,7 @@ test "config works with null HOME (env isolation)" {
     try std.testing.expect(cfg.mode == .tui);
     try std.testing.expectEqualStrings(model_default, cfg.model);
     try std.testing.expectEqualStrings(provider_default, cfg.provider);
-    try std.testing.expectEqualStrings(session_dir_default, cfg.session_dir);
+    try std.testing.expectEqualStrings("", cfg.session_dir);
     try std.testing.expect(cfg.theme == null);
     try std.testing.expect(cfg.provider_cmd == null);
     try std.testing.expect(cfg.ca_file == null);

@@ -172,10 +172,14 @@ Canonical `pz` state lives under `.pz/`:
 - `./.pz/settings.json` — project-local overrides
 - `~/.pz/auth.json` — OAuth / API key credentials
 - `~/.pz/state.json` — local machine state
-- `~/.pz/sessions/` and `./.pz/sessions/` — persisted sessions
+- `~/.pz/sessions/` — persisted sessions shared across working directories. Use `--session-dir`, `PZ_SESSION_DIR`, or the `session_dir` setting to override this location. If `HOME` is unavailable, set a session directory explicitly or use `--no-session`.
 - `~/.pz/policy.json` and `./.pz/policy.json` — authoritative signed policy bundles
 - `~/.agents/skills/`, `~/.pz/skills/` and `./.pz/skills/` — skill definitions, with later directories overriding earlier ones by directory name
 - `AGENTS.md` — policy-controlled context files
+
+To bring sessions from an older checkout into the shared session history, close
+any running `pz` instances and move the `*.jsonl` files from
+`./.pz/sessions/` into `~/.pz/sessions/`, preserving any existing files there.
 
 For models missing from the built-in context-window registry, set the verified
 window size (in tokens) by exact model ID in `settings.json`:

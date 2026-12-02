@@ -7070,16 +7070,18 @@ fn newSid(alloc: std.mem.Allocator) ![]u8 {
 }
 
 fn resolveSessionPlan(alloc: std.mem.Allocator, run_cmd: cli.Run) !core.session.selector.Plan {
+    if (run_cmd.session == .explicit and isPathLike(run_cmd.session.explicit)) {
+        return core.session.selector.fromPath(alloc, run_cmd.session.explicit);
+    }
+    if (run_cmd.cfg.session_dir.len == 0) return error.SessionDirectoryRequired;
+
     return switch (run_cmd.session) {
         .auto, .picker => .{
             .sid = try newSid(alloc),
             .dir_path = try alloc.dupe(u8, run_cmd.cfg.session_dir),
         },
         .cont, .resm => core.session.selector.latestInDir(alloc, run_cmd.cfg.session_dir),
-        .explicit => |raw| {
-            if (isPathLike(raw)) return core.session.selector.fromPath(alloc, raw);
-            return core.session.selector.fromIdOrPrefix(alloc, run_cmd.cfg.session_dir, raw);
-        },
+        .explicit => |raw| core.session.selector.fromIdOrPrefix(alloc, run_cmd.cfg.session_dir, raw),
     };
 }
 
