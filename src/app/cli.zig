@@ -143,8 +143,8 @@ pub const help_text =
     \\  -p, --prompt <TEXT>         Prompt text (required for print; optional seed for json)
     \\  -C, --config <PATH>         Config file path
     \\      --no-config             Disable config file loading
-    \\  -c, --continue              Continue most recent session
-    \\  -r, --resume                Select a session to resume
+    \\  -c, --continue              Continue most recent session for this directory
+    \\  -r, --resume                Select a session to resume for this directory
     \\      --session <ID|PATH>     Use a specific session ID or .jsonl path
     \\      --no-session            Disable session persistence
     \\      --model <MODEL>         Override model id

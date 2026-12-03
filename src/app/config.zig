@@ -319,14 +319,17 @@ pub fn discover(
     };
     errdefer out.deinit(alloc);
 
+    const cwd = try dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(cwd);
     if (validateHome(env.home)) |home| {
-        const session_dir = try std.fs.path.join(alloc, &.{ home, session_dir_default });
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(cwd, &digest, .{});
+        const key = std.fmt.bytesToHex(digest, .lower);
+        const session_dir = try std.fs.path.join(alloc, &.{ home, session_dir_default, &key });
         alloc.free(out.session_dir);
         out.session_dir = session_dir;
     }
 
-    const cwd = try dir.realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(cwd);
     const resolved = try core.policy.loadResolved(alloc, io, cwd, env.home);
     defer core.policy.deinitResolved(alloc, resolved);
     out.policy_lock = resolved.doc.lock;
@@ -924,6 +927,20 @@ test "config local auto file overrides global settings" {
     try std.testing.expectEqualStrings("local-cmd", cfg.provider_cmd.?);
     try std.testing.expect(cfg.ca_file != null);
     try std.testing.expectEqualStrings("local-ca.pem", cfg.ca_file.?);
+
+    var continued = try discover(std.testing.allocator, std.testing.io, tmp.dir, try args.parse(&.{"-c"}), .{
+        .home = home_abs,
+    });
+    defer continued.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("local-sessions", continued.session_dir);
+    try std.testing.expectEqualStrings("local-model", continued.model);
+
+    var overridden = try discover(std.testing.allocator, std.testing.io, tmp.dir, try args.parse(&.{ "--continue", "--session-dir", "explicit-sessions" }), .{
+        .home = home_abs,
+        .session_dir = "env-sessions",
+    });
+    defer overridden.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("explicit-sessions", overridden.session_dir);
 }
 
 test "config policy ca_file overrides local config" {
@@ -1105,7 +1122,7 @@ test "config cli --models overrides file models" {
     try std.testing.expectEqualStrings("cli-model", cfg.enabled_models.?[0]);
 }
 
-test "default session directory is shared across working directories" {
+test "continue uses the same default session directory as new sessions in its working directory" {
     var first = std.testing.tmpDir(.{});
     defer first.cleanup();
     var second = std.testing.tmpDir(.{});
@@ -1114,15 +1131,17 @@ test "default session directory is shared across working directories" {
     const alloc = std.testing.allocator;
     const home = try first.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(home);
-    const expected = try std.fs.path.join(alloc, &.{ home, ".pz", "sessions" });
-    defer alloc.free(expected);
+    const env: Env = .{ .home = home };
+    var first_new = try discover(alloc, std.testing.io, first.dir, try args.parse(&.{}), env);
+    defer first_new.deinit(alloc);
+    const cont = try args.parse(&.{"-c"});
+    var first_cont = try discover(alloc, std.testing.io, first.dir, cont, env);
+    defer first_cont.deinit(alloc);
+    var second_cont = try discover(alloc, std.testing.io, second.dir, cont, env);
+    defer second_cont.deinit(alloc);
 
-    const parsed = try args.parse(&.{});
-    for ([_]std.Io.Dir{ first.dir, second.dir }) |dir| {
-        var cfg = try discover(alloc, std.testing.io, dir, parsed, .{ .home = home });
-        defer cfg.deinit(alloc);
-        try std.testing.expectEqualStrings(expected, cfg.session_dir);
-    }
+    try std.testing.expectEqualStrings(first_new.session_dir, first_cont.session_dir);
+    try std.testing.expect(!std.mem.eql(u8, first_cont.session_dir, second_cont.session_dir));
 }
 
 test "config works with null HOME (env isolation)" {

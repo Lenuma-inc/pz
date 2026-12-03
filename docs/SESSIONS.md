@@ -22,8 +22,12 @@ Markdown locally. `/share` publishes to GitHub Gists and requires `gh`.
 
 From a shell, use `pz resume` for the picker, `pz resume --last` for the
 latest session, or `pz resume <id>` for a specific session. Use
-`--session <id-or-jsonl-path>` to select one on launch. Sessions normally live
-in `~/.pz/sessions/`. Override with `--session-dir` or `PZ_SESSION_DIR`.
+`--session <id-or-jsonl-path>` to select one on launch. `pz -c` (`--continue`)
+picks the most recently updated session for the current working directory.
+By default, each working directory has its own subdirectory under
+`~/.pz/sessions/`. Override the store with `--session-dir` or `PZ_SESSION_DIR`.
+Older sessions in the shared store can still be opened with an explicit JSONL
+path or `--session-dir ~/.pz/sessions`.
 Use `--no-session` to disable persistence.
 
 ## Shell and background jobs
