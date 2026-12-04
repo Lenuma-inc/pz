@@ -88,7 +88,7 @@ even with debug info retained.
 
 ## Build
 
-The minimum [Zig](https://ziglang.org) version declared in `build.zig.zon` is 0.16.0.
+The minimum [Zig](https://ziglang.org) version declared in `build.zig.zon` is 0.17.0.
 
 ```
 zig build

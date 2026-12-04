@@ -87,7 +87,7 @@ pub const EvalKernel = struct {
     }
 
     pub fn run(self: *EvalKernel, alloc: std.mem.Allocator, code: []const u8, cancel: ?*tools.CancelSrc) !ScriptResult {
-        const terminated = try alloc.dupeZ(u8, code);
+        const terminated = try alloc.dupeSentinel(u8, code, 0);
         defer alloc.free(terminated);
         var context: CancelContext = .{ .source = cancel };
         const raw = c.pz_js_cell(self.runtime, terminated.ptr, code.len, &context, isCanceled) orelse

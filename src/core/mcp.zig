@@ -792,8 +792,8 @@ pub fn searchAlloc(alloc: std.mem.Allocator, manager: *const Manager, server: []
         if (!std.mem.eql(u8, binding.server_name, server)) continue;
         var words = std.mem.tokenizeAny(u8, query, " \t\r\n");
         while (words.next()) |word| {
-            if (std.ascii.indexOfIgnoreCase(binding.remote_name, word) == null and
-                std.ascii.indexOfIgnoreCase(entry.spec.desc, word) == null) break;
+            if (std.ascii.findIgnoreCase(binding.remote_name, word) == null and
+                std.ascii.findIgnoreCase(entry.spec.desc, word) == null) break;
         } else {
             if (total >= offset and len < limit) {
                 const desc = entry.spec.desc;

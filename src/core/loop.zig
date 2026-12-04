@@ -2112,7 +2112,7 @@ fn runXdev(opts: Opts, tc: providers.ToolCall, scratch: std.mem.Allocator, image
                 if (!tools.isDeferred(entry)) continue;
                 var words = std.mem.tokenizeAny(u8, req.query, " \t\r\n");
                 while (words.next()) |word| {
-                    if (std.ascii.indexOfIgnoreCase(entry.name, word) == null and std.ascii.indexOfIgnoreCase(entry.spec.desc, word) == null) break;
+                    if (std.ascii.findIgnoreCase(entry.name, word) == null and std.ascii.findIgnoreCase(entry.spec.desc, word) == null) break;
                 } else {
                     if (total >= req.offset and count < found.len) {
                         const desc = entry.spec.desc;
