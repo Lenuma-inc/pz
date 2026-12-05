@@ -280,7 +280,6 @@ pub fn retryLoop(
     http: *std.http.Client,
     uri: std.Uri,
     body: []const u8,
-    hdrs: *std.ArrayListUnmanaged(std.http.Header),
     auth: *auth_mod.Result,
     alloc: std.mem.Allocator,
     tag: auth_mod.Provider,
@@ -294,7 +293,8 @@ pub fn retryLoop(
 ) !void {
     // Proactive refresh: check token expiry before first attempt
     try tryProactiveRefresh(alloc, auth, tag, ca_file, ar);
-    try appendSessionAffinityHeaders(ar, hdrs, tag, auth, session_id);
+    var hdrs = try rebuildHdrs(auth, ar);
+    try appendSessionAffinityHeaders(ar, &hdrs, tag, auth, session_id);
 
     var attempt: u32 = 0;
     var did_refresh = false;
@@ -332,8 +332,8 @@ pub fn retryLoop(
                 try drainResponse(stream, ar);
                 stream.req.deinit();
                 request_live = false;
-                hdrs.* = try rebuildHdrs(auth, ar);
-                try appendSessionAffinityHeaders(ar, hdrs, tag, auth, session_id);
+                hdrs = try rebuildHdrs(auth, ar);
+                try appendSessionAffinityHeaders(ar, &hdrs, tag, auth, session_id);
                 continue;
             } else |_| {
                 return error.RefreshFailed;
@@ -657,10 +657,8 @@ pub fn SseClient(comptime Cfg: type) type {
                     }
                 }
             }
-            var hdrs = try Cfg.buildAuthHeaders(&self.auth, ar);
-
             var slp = RealSleeper{ .el = self.el };
-            try runCancelable(self.cancel, retryLoop, .{ stream, &self.http, uri, body, &hdrs, &self.auth, self.alloc, Cfg.provider_tag, self.ca_file, ar, &slp, @as(*const fn (*auth_mod.Result, std.mem.Allocator) anyerror!std.ArrayListUnmanaged(std.http.Header), Cfg.buildAuthHeaders), req.prompt_cache_key, self.cancel, @as(std.http.Client.Request.RedirectBehavior, if (self.endpoint != null) .unhandled else @enumFromInt(3)) });
+            try runCancelable(self.cancel, retryLoop, .{ stream, &self.http, uri, body, &self.auth, self.alloc, Cfg.provider_tag, self.ca_file, ar, &slp, @as(*const fn (*auth_mod.Result, std.mem.Allocator) anyerror!std.ArrayListUnmanaged(std.http.Header), Cfg.buildAuthHeaders), req.prompt_cache_key, self.cancel, @as(std.http.Client.Request.RedirectBehavior, if (self.endpoint != null) .unhandled else @enumFromInt(3)) });
             errdefer stream.req.deinit();
 
             stream.limits = if (self.endpoint != null) null else try @import("limits.zig").parse(Cfg.provider_tag, stream.response.?.head.bytes);
