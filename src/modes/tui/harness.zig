@@ -120,7 +120,28 @@ pub const Ui = struct {
         }
     }
 
-    fn onProviderInner(self: *Ui, seq: ?u64, ev: core.providers.Event) !void {
+    fn onProviderInner(self: *Ui, seq: ?u64, raw: core.providers.Event) !void {
+        // Normalize display data before either consumer mutates its state.
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const sanitize = @import("../../core/utf8.zig").sanitizeMaybeAlloc;
+        const ev: core.providers.Event = switch (raw) {
+            .text => |text| .{ .text = try sanitize(alloc, text) },
+            .thinking => |text| .{ .thinking = try sanitize(alloc, text) },
+            .err => |text| .{ .err = try sanitize(alloc, text) },
+            .tool_call => |tc| .{ .tool_call = .{
+                .id = try sanitize(alloc, tc.id),
+                .name = try sanitize(alloc, tc.name),
+                .args = try sanitize(alloc, tc.args),
+            } },
+            .tool_result => |tr| .{ .tool_result = .{
+                .id = try sanitize(alloc, tr.id),
+                .output = try sanitize(alloc, tr.output),
+                .is_err = tr.is_err,
+            } },
+            .message, .reasoning, .usage, .stop => raw,
+        };
         // Map provider-local seq to transcript-global seq space.
         // The provider's seq starts at 1 per turn, but the transcript's
         // internal counter may be much higher. Use the transcript's own
@@ -867,6 +888,19 @@ test "harness renders full-width transcript with footer" {
 
     try std.testing.expect(out.view().len != 0);
     try std.testing.expect(std.mem.indexOf(u8, out.view(), "\x1b[2J") != null);
+}
+
+test "harness renders provider text and tool results with invalid UTF-8" {
+    var ui = try Ui.init(std.testing.allocator, 48, 12, "gpt", "openai");
+    defer ui.deinit();
+    try ui.onProvider(.{ .text = "до\xffпосле" });
+    try ui.onProvider(.{ .tool_call = .{ .id = "c\xff", .name = "read", .args = "{}" } });
+    try ui.onProvider(.{ .tool_result = .{ .id = "c\xff", .output = "out\xff", .is_err = false } });
+    var raw: [8192]u8 = undefined;
+    var out = TestBuf.init(&raw);
+    try ui.draw(&out);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.view()));
+    try std.testing.expect(std.mem.indexOf(u8, out.view(), "�") != null);
 }
 
 test "harness tool footer shows redacted bash command" {

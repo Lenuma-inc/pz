@@ -973,7 +973,7 @@ pub const LoopCtx = struct {
                     continue :state .done;
                 }
 
-                const ev = (self.stream.?.next() catch |next_err| {
+                const raw_ev = (self.stream.?.next() catch |next_err| {
                     if (!isCanceled(self.opts) and self.stream_retry.retry(next_err)) {
                         if (self.opts.abort_slot) |slot| slot.set(null);
                         self.stream.?.deinit();
@@ -1003,7 +1003,15 @@ pub const LoopCtx = struct {
                     continue :state .idle;
                 };
 
+                // Keep display text consistent across every mode, the session
+                // journal and live history without rewriting tool inputs.
+                var event_arena = std.heap.ArenaAllocator.init(self.opts.alloc);
+                defer event_arena.deinit();
+                const ev = normalizeProviderText(event_arena.allocator(), raw_ev) catch |err|
+                    return failWithReport(self.opts, .stream_next, err);
                 self.stream_retry.saw_event = true;
+                // Opaque reasoning cannot be repaired and sent back verbatim.
+                if (ev == .reasoning and !std.unicode.utf8ValidateSlice(ev.reasoning)) continue :state .streaming;
                 self.opts.mode.push(.{ .provider = ev }) catch |mode_err| {
                     return failWithReport(self.opts, .mode_push, mode_err);
                 };
@@ -2700,6 +2708,16 @@ fn parseArgs(
     }) catch |parse_err| switch (parse_err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidToolArgs,
+    };
+}
+
+fn normalizeProviderText(alloc: std.mem.Allocator, ev: providers.Event) error{OutOfMemory}!providers.Event {
+    const sanitize = @import("utf8.zig").sanitizeMaybeAlloc;
+    return switch (ev) {
+        .text => |text| .{ .text = try sanitize(alloc, text) },
+        .thinking => |text| .{ .thinking = try sanitize(alloc, text) },
+        .err => |text| .{ .err = try sanitize(alloc, text) },
+        else => ev,
     };
 }
 

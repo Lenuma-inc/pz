@@ -638,14 +638,7 @@ const TuiSink = struct {
 
     fn push(self: *TuiSink, ev: core.loop.ModeEv) !void {
         switch (ev) {
-            .provider => |pev| {
-                // Provider text may contain invalid UTF-8 from API responses.
-                // Sanitize text fields before TUI rendering.
-                self.ui.onProvider(pev) catch |err| switch (err) {
-                    error.InvalidUtf8 => try self.pushSanitized(pev),
-                    else => return err,
-                };
-            },
+            .provider => |pev| try self.ui.onProvider(pev),
             .session_write_err => |msg| {
                 const note = try std.fmt.allocPrint(self.ui.alloc, "[session write failed: {s}]", .{msg});
                 defer self.ui.alloc.free(note);
@@ -665,53 +658,6 @@ const TuiSink = struct {
         try self.ui.draw(self.out);
     }
 
-    fn pushSanitized(self: *TuiSink, pev: core.providers.Event) !void {
-        const alloc = self.ui.alloc;
-        switch (pev) {
-            .reasoning => {},
-            .text => |t| {
-                const s = try sanitizeUtf8LossyAlloc(alloc, t);
-                defer alloc.free(s);
-                try self.ui.onProvider(.{ .text = s });
-            },
-            .thinking => |t| {
-                const s = try sanitizeUtf8LossyAlloc(alloc, t);
-                defer alloc.free(s);
-                try self.ui.onProvider(.{ .thinking = s });
-            },
-            .tool_call => |tc| {
-                const s_id = try sanitizeUtf8LossyAlloc(alloc, tc.id);
-                defer alloc.free(s_id);
-                const s_name = try sanitizeUtf8LossyAlloc(alloc, tc.name);
-                defer alloc.free(s_name);
-                const s_args = try sanitizeUtf8LossyAlloc(alloc, tc.args);
-                defer alloc.free(s_args);
-                try self.ui.onProvider(.{ .tool_call = .{
-                    .id = s_id,
-                    .name = s_name,
-                    .args = s_args,
-                } });
-            },
-            .tool_result => |tr| {
-                const s_id = try sanitizeUtf8LossyAlloc(alloc, tr.id);
-                defer alloc.free(s_id);
-                const s_out = try sanitizeUtf8LossyAlloc(alloc, tr.output);
-                defer alloc.free(s_out);
-                try self.ui.onProvider(.{ .tool_result = .{
-                    .id = s_id,
-                    .output = s_out,
-                    .is_err = tr.is_err,
-                } });
-            },
-            .err => |t| {
-                const s = try sanitizeUtf8LossyAlloc(alloc, t);
-                defer alloc.free(s);
-                try self.ui.onProvider(.{ .err = s });
-            },
-            // Non-text events pass through directly
-            .message, .usage, .stop => try self.ui.onProvider(pev),
-        }
-    }
 };
 
 const AskUiCtx = tui_ask.AskUiCtx;

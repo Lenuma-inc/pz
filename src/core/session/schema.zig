@@ -245,7 +245,9 @@ fn sanitizeData(alloc: std.mem.Allocator, data: Event.Data) error{OutOfMemory}!E
         .text => |t| .{
             .text = .{ .text = try utf8.sanitizeMaybeAlloc(alloc, t.text) },
         },
-        .reasoning => |t| .{ .reasoning = t },
+        // Opaque reasoning is replayed to the provider; don't rewrite it.
+        // Invalid UTF-8 would stringify as a byte array, which decode rejects.
+        .reasoning => |t| if (std.unicode.utf8ValidateSlice(t.text)) .{ .reasoning = t } else .{ .noop = {} },
         .thinking => |t| .{
             .thinking = .{ .text = try utf8.sanitizeMaybeAlloc(alloc, t.text) },
         },
@@ -339,6 +341,14 @@ test "session event json replaces invalid utf8 lossy" {
     var parsed = try decodeSlice(std.testing.allocator, raw);
     defer parsed.deinit();
     try std.testing.expectEqualStrings(utf8_case.lossy_tool_out, parsed.value.data.tool_result.output);
+}
+
+test "session event json remains readable after invalid UTF-8 opaque reasoning" {
+    const raw = try encodeAlloc(std.testing.allocator, .{ .at_ms = 7, .data = .{ .reasoning = .{ .text = "\xff" } } });
+    defer std.testing.allocator.free(raw);
+    var parsed = try decodeSlice(std.testing.allocator, raw);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.data == .noop);
 }
 
 test "session event json rejects wrong version" {

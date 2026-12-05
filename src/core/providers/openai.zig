@@ -164,8 +164,9 @@ const ErrorEv = struct {
 
 // ── SSE parsing ────────────────────────────────────────────────────────
 
-fn parseSseDataImpl(self: anytype, data: []const u8) !?providers.Event {
+fn parseSseDataImpl(self: anytype, raw: []const u8) !?providers.Event {
     const ar = self.arena.allocator();
+    const data = try sanitizeUtf8(ar, raw);
 
     const env = std.json.parseFromSlice(Envelope, ar, data, json_opts) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -202,6 +203,12 @@ fn parseSseDataImpl(self: anytype, data: []const u8) !?providers.Event {
     });
 
     const resolved = event_map.get(ev_type) orelse return null;
+    // Lossy recovery is only for presentation/diagnostics. Never feed repaired
+    // bytes into the tool lifecycle or other structured provider state.
+    if (data.ptr != raw.ptr) switch (resolved) {
+        .output_text_delta, .refusal_delta, .reasoning_delta, .failed, .error_ev => {},
+        else => return null,
+    };
     return switch (resolved) {
         .output_item_added => onOutputItemAdded(self, ar, data),
         .output_item_done => onOutputItemDone(self, ar, data),
@@ -764,6 +771,17 @@ test "parseSseData output_text.delta emits text event" {
     );
     try testing.expect(ev != null);
     try testing.expectEqualStrings("hello", ev.?.text);
+}
+
+test "parseSseData recovers invalid UTF-8 text without rewriting tool frames" {
+    var stream = testStream();
+    defer stream.arena.deinit();
+    const ev = (try testParse(&stream, "{\"type\":\"response.output_text.delta\",\"delta\":\"до\xffпосле🙂\"}")) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("до�после🙂", ev.text);
+
+    const call = try testParse(&stream, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\xffb\\\"}\"}}");
+    try testing.expect(call == null);
+    try testing.expect(!stream.ext.saw_tool_call);
 }
 
 test "parseSseData refusal delta emits text event" {
