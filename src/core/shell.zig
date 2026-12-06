@@ -358,7 +358,8 @@ fn wordsTouchProtectedPath(alloc: Allocator, words: []const []u8, depth: usize) 
                 break;
             }
             if (std.mem.eql(u8, word, "-u")) {
-                i += @intFromBool(i + 1 < words.len) + 1;
+                i += 1;
+                if (i < words.len) i += 1;
                 continue;
             }
             if (word.len != 0 and word[0] == '-') {
@@ -526,6 +527,12 @@ test "nested sh -c single quotes" {
 
 test "env wrapper preserves protected path detection" {
     try testing.expect(try touchesProtectedPath(talloc, "env FOO=1 bash -c 'cat ~/.pz/settings.json'"));
+}
+
+test "env -u skips its argument without skipping the wrapped command" {
+    try testing.expect(!try touchesProtectedPath(talloc, "env -u LD_PRELOAD -u MANGOHUD_CONFIG printf ok"));
+    try testing.expect(try touchesProtectedPath(talloc, "env -u LD_PRELOAD bash -c 'cat ~/.pz/settings.json'"));
+    try testing.expect(!try touchesProtectedPath(talloc, "env -u"));
 }
 
 test "exec wrapper preserves protected path detection" {
