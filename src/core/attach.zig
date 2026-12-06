@@ -13,6 +13,19 @@ pub const Loaded = struct {
     note: []const u8,
 };
 
+// Zig's Linux stat backend treats ENAMETOOLONG as a bug, but its path
+// conversion only checks the total length, not individual components.
+fn pathTooLong(path: []const u8) bool {
+    if (path.len >= std.Io.Dir.max_path_bytes) return true;
+    if (@import("builtin").os.tag == .linux) {
+        var components = std.mem.splitScalar(u8, path, '/');
+        while (components.next()) |component| {
+            if (component.len > std.Io.Dir.max_name_bytes) return true;
+        }
+    }
+    return false;
+}
+
 pub const Paths = struct {
     text: []const u8,
     pos: usize = 0,
@@ -81,7 +94,7 @@ pub const Paths = struct {
             const explicit = uri or std.fs.path.isAbsolute(path) or std.mem.startsWith(u8, path, "./") or
                 std.mem.startsWith(u8, path, "../") or std.mem.startsWith(u8, path, "~/") or std.mem.startsWith(u8, path, "@");
             if (!explicit) {
-                if (std.fs.path.extension(path).len == 0) continue;
+                if (std.fs.path.extension(path).len == 0 or pathTooLong(path)) continue;
                 const st = std.Io.Dir.cwd().statFile(sys.io, path, .{}) catch continue;
                 if (st.kind != .file) continue;
             }
@@ -106,6 +119,7 @@ pub const Paths = struct {
                 path = path[1..];
             }
             if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidAttachmentPath;
+            if (explicit and pathTooLong(path)) return error.AttachmentPathTooLong;
             if (!uri and !std.mem.startsWith(u8, self.buf[0..len], "@")) {
                 if (std.Io.Dir.cwd().statFile(sys.io, path, .{})) |st| {
                     if (st.kind == .directory) continue;
@@ -125,10 +139,15 @@ pub const Paths = struct {
 pub fn isExistingPathPrompt(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (!std.fs.path.isAbsolute(trimmed)) return false;
-    if (std.Io.Dir.cwd().statFile(sys.io, trimmed, .{})) |_| return true else |_| {}
+    if (pathExists(trimmed)) return true;
     const end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse return false;
-    if (std.Io.Dir.cwd().statFile(sys.io, trimmed[0..end], .{})) |_| return true else |_| {}
-    return false;
+    return pathExists(trimmed[0..end]);
+}
+
+fn pathExists(path: []const u8) bool {
+    if (pathTooLong(path)) return false;
+    _ = std.Io.Dir.cwd().statFile(sys.io, path, .{}) catch return false;
+    return true;
 }
 
 pub fn isPrompt(text: []const u8) bool {
@@ -144,8 +163,10 @@ pub fn readAlloc(alloc: std.mem.Allocator, input: []const u8) !Loaded {
         break :blk try std.fs.path.join(alloc, &.{ home, input[2..] });
     } else try alloc.dupe(u8, input);
     defer alloc.free(expanded);
+    if (pathTooLong(expanded)) return error.AttachmentPathTooLong;
     const path = try std.Io.Dir.cwd().realPathFileAlloc(sys.io, expanded, alloc);
     defer alloc.free(path);
+    if (pathTooLong(path)) return error.AttachmentPathTooLong;
     const st = try std.Io.Dir.cwd().statFile(sys.io, path, .{});
     if (st.kind != .file) return error.AttachmentNotRegular;
     if (st.size > max_source_bytes) return error.AttachmentTooLarge;
@@ -252,6 +273,21 @@ test "attachment paths handle quoted, escaped, URI and multiple files" {
     try std.testing.expect(!isPrompt("File \"/tmp/settings_dialog.py\", line 1839, in eventFilter"));
     var invalid = Paths{ .text = "file:///tmp/x%00.png" };
     try std.testing.expectError(error.InvalidAttachmentPath, invalid.next());
+}
+
+test "attachment paths reject oversized Linux components before filesystem probes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const long_name = "legacy_layout=0,horizontal,hud_no_margin,hud_compact,table_columns=1000,font_size=18,font_size_text=18," ++
+        "round_corners=10.0,time,gpu_stats,gpu_core_clock,gpu_mem_clock,gpu_power,gpu_temp,gpu_junction_temp,gpu_mem_temp," ++
+        "vram,cpu_stats,cpu_mhz,cpu_temp,ram,io_read,io_write,fps,frame_timing=1,frametime=0,engine_version,winesync";
+    var implicit = Paths{ .text = "этот конфиг " ++ long_name ++ " не влазиет  \"/tmp/pz-paste.png\"" };
+    try std.testing.expectEqualStrings("/tmp/pz-paste.png", (try implicit.next()).?);
+
+    const too_long = "/tmp/" ++ long_name;
+    var explicit = Paths{ .text = too_long };
+    try std.testing.expectError(error.AttachmentPathTooLong, explicit.next());
+    try std.testing.expect(!isExistingPathPrompt(too_long ++ " more text"));
+    try std.testing.expectError(error.AttachmentPathTooLong, readAlloc(std.testing.allocator, too_long));
 }
 
 test "attachment paths ignore pasted shell code and keep multiline file drops" {
