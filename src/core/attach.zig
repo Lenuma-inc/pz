@@ -280,8 +280,10 @@ test "attachment paths reject oversized Linux components before filesystem probe
     const long_name = "legacy_layout=0,horizontal,hud_no_margin,hud_compact,table_columns=1000,font_size=18,font_size_text=18," ++
         "round_corners=10.0,time,gpu_stats,gpu_core_clock,gpu_mem_clock,gpu_power,gpu_temp,gpu_junction_temp,gpu_mem_temp," ++
         "vram,cpu_stats,cpu_mhz,cpu_temp,ram,io_read,io_write,fps,frame_timing=1,frametime=0,engine_version,winesync";
-    var implicit = Paths{ .text = "этот конфиг " ++ long_name ++ " не влазиет  \"/tmp/pz-paste.png\"" };
-    try std.testing.expectEqualStrings("/tmp/pz-paste.png", (try implicit.next()).?);
+    var implicit = Paths{ .text = "этот конфиг " ++ long_name ++ " не влазиет  \"/tmp/pz-paste-1.png\"  \"/tmp/pz-paste-2.png\" " };
+    try std.testing.expectEqualStrings("/tmp/pz-paste-1.png", (try implicit.next()).?);
+    try std.testing.expectEqualStrings("/tmp/pz-paste-2.png", (try implicit.next()).?);
+    try std.testing.expect(try implicit.next() == null);
 
     const too_long = "/tmp/" ++ long_name;
     var explicit = Paths{ .text = too_long };

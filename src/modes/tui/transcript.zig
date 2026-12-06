@@ -537,7 +537,7 @@ pub const Transcript = struct {
 
                 if (b.kind == .image) {
                     try self.renderImageBlock(&ctx, b);
-                } else if (b.kind == .text or b.kind == .user) {
+                } else if (b.kind == .text) {
                     try self.renderMdBlock(&ctx, &md, b);
                 } else if (b.line_mode == .ellipsis) {
                     try renderEllipsisBlock(&ctx, b);
@@ -788,7 +788,7 @@ pub const Transcript = struct {
         if (b.kind == .image) return image.img_rows;
         const rows = if (b.line_mode == .ellipsis)
             @as(usize, if (w == 0) 0 else 1)
-        else if (b.kind == .text or b.kind == .user)
+        else if (b.kind == .text)
             try countMdLines(alloc, b.text(), w)
         else
             countLines(b.text(), w);
@@ -2481,17 +2481,21 @@ test "error block renders with err fg, bold, and error bg" {
     try std.testing.expect(frame.Color.eql(c_last.style.bg, t.tool_error_bg));
 }
 
-test "user message has user_msg_bg" {
+test "user message preserves literal text and has user_msg_bg" {
     var tr = Transcript.init(std.testing.allocator);
     defer tr.deinit();
 
-    try tr.userText("hello from user");
+    const prompt = "_f_f_f _ \"/tmp/a_b.png\"";
+    try tr.userText(prompt);
 
     var frm = try frame.Frame.init(std.testing.allocator, 30, 1);
     defer frm.deinit(std.testing.allocator);
     try tr.render(&frm, .{ .x = 0, .y = 0, .w = 30, .h = 1 });
 
     const t = theme.get();
+    for (prompt, 1..) |byte, col| {
+        try std.testing.expectEqual(@as(u21, byte), (try frm.cell(col, 0)).cp);
+    }
     // Padding col and text col both have user_msg_bg
     const c0 = try frm.cell(0, 0);
     try std.testing.expect(frame.Color.eql(c0.style.bg, t.user_msg_bg));
