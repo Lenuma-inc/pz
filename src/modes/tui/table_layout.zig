@@ -2,13 +2,37 @@
 const std = @import("std");
 const frame = @import("frame.zig");
 const theme = @import("theme.zig");
-const wc = @import("wcwidth.zig");
 
 pub const max_cols: usize = 32;
 
 pub const Layout = struct {
     ncols: usize,
     widths: [max_cols]usize,
+
+    /// Fit padded columns without squeezing a multi-column glyph into one cell.
+    /// If even the minimum widths do not fit, the caller stacks the cells.
+    pub fn fit(self: *Layout, max_w: usize) bool {
+        const overhead = 1 + 3 * self.ncols;
+        const widths = self.widths[0..self.ncols];
+        var total: usize = overhead;
+        var minimum: usize = overhead;
+        for (widths) |*w| {
+            // No column can use more than the entire viewport.
+            w.* = @max(@min(w.*, max_w), 1);
+            total += w.*;
+            minimum += @min(w.*, 2);
+        }
+        if (minimum > max_w) return false;
+        while (total > max_w) {
+            var widest: usize = 0;
+            for (widths, 0..) |w, i| {
+                if (w > widths[widest]) widest = i;
+            }
+            widths[widest] -= 1;
+            total -= 1;
+        }
+        return true;
+    }
 };
 
 pub const Rule = enum {
@@ -63,65 +87,6 @@ pub fn splitCells(line: []const u8, buf: *[max_cols][]const u8) usize {
         }
     }
     return n;
-}
-
-// -- Layout computation --
-
-pub fn computeLayout(lines: []const []const u8, max_w: usize) Layout {
-    var layout = Layout{
-        .ncols = 0,
-        .widths = std.mem.zeroes([max_cols]usize),
-    };
-    var cells_buf: [max_cols][]const u8 = undefined;
-
-    for (lines) |line| {
-        const ncells = splitCells(line, &cells_buf);
-        if (ncells > layout.ncols) layout.ncols = ncells;
-        if (isSepLine(line)) continue;
-
-        var i: usize = 0;
-        while (i < ncells and i < layout.widths.len) : (i += 1) {
-            const w = @max(@as(usize, 1), wc.strwidth(cells_buf[i]));
-            if (w > layout.widths[i]) layout.widths[i] = w;
-        }
-    }
-
-    if (layout.ncols == 0) return layout;
-
-    var i: usize = 0;
-    while (i < layout.ncols) : (i += 1) {
-        if (layout.widths[i] == 0) layout.widths[i] = 1;
-    }
-
-    const overhead = 1 + 3 * layout.ncols;
-    if (max_w <= overhead) {
-        i = 0;
-        while (i < layout.ncols) : (i += 1) layout.widths[i] = 1;
-        return layout;
-    }
-
-    const avail = max_w - overhead;
-    var total: usize = 0;
-    i = 0;
-    while (i < layout.ncols) : (i += 1) total += layout.widths[i];
-
-    while (total > avail) {
-        var widest_idx: ?usize = null;
-        var widest: usize = 0;
-        i = 0;
-        while (i < layout.ncols) : (i += 1) {
-            const w = layout.widths[i];
-            if (w > widest and w > 1) {
-                widest = w;
-                widest_idx = i;
-            }
-        }
-        if (widest_idx == null) break;
-        layout.widths[widest_idx.?] -= 1;
-        total -= 1;
-    }
-
-    return layout;
 }
 
 // -- Rendering --
@@ -180,106 +145,32 @@ pub fn renderRule(
     }
 }
 
-pub fn renderRowAligned(
+pub fn renderRow(
     frm: *frame.Frame,
     x: usize,
     y: usize,
-    max_w: usize,
-    line: []const u8,
+    cells: []const []const frame.Cell,
     layout: Layout,
     base_st: frame.Style,
-    is_header: bool,
-) (frame.Frame.PosError || error{InvalidUtf8})!void {
-    if (max_w == 0 or layout.ncols == 0) return;
-
-    const border_st = frame.Style{
-        .fg = theme.get().border_muted,
-        .bg = base_st.bg,
-    };
-
-    var col: usize = 0;
-
-    var cells_buf: [max_cols][]const u8 = undefined;
-    const ncells = splitCells(line, &cells_buf);
-
-    if (col < max_w) {
-        try frm.set(x + col, y, 0x2502, border_st);
+) frame.Frame.PosError!void {
+    const border_st = frame.Style{ .fg = theme.get().border_muted, .bg = base_st.bg };
+    var col = x;
+    try frm.set(col, y, 0x2502, border_st);
+    col += 1;
+    for (cells, layout.widths[0..layout.ncols]) |cell, width| {
+        try frm.set(col, y, ' ', base_st);
+        col += 1;
+        for (cell) |glyph| {
+            try frm.setCell(col, y, glyph);
+            col += 1;
+        }
+        for (cell.len..width + 1) |_| {
+            try frm.set(col, y, ' ', base_st);
+            col += 1;
+        }
+        try frm.set(col, y, 0x2502, border_st);
         col += 1;
     }
-
-    var ci: usize = 0;
-    while (ci < layout.ncols) : (ci += 1) {
-        if (col < max_w) {
-            try frm.set(x + col, y, ' ', base_st);
-            col += 1;
-        }
-
-        const cell = if (ci < ncells) cells_buf[ci] else "";
-        var cell_st = base_st;
-        if (is_header) cell_st.bold = true;
-
-        const written = try writeClippedCols(frm, x + col, y, max_w - col, cell, layout.widths[ci], cell_st);
-        col += written;
-
-        var pad: usize = written;
-        while (pad < layout.widths[ci] and col < max_w) : (pad += 1) {
-            try frm.set(x + col, y, ' ', cell_st);
-            col += 1;
-        }
-
-        if (col < max_w) {
-            try frm.set(x + col, y, ' ', base_st);
-            col += 1;
-        }
-        if (col < max_w) {
-            try frm.set(x + col, y, 0x2502, border_st);
-            col += 1;
-        }
-    }
-}
-
-fn writeClippedCols(
-    frm: *frame.Frame,
-    x: usize,
-    y: usize,
-    max_w: usize,
-    text: []const u8,
-    col_limit: usize,
-    st: frame.Style,
-) (frame.Frame.PosError || error{InvalidUtf8})!usize {
-    if (max_w == 0 or col_limit == 0 or text.len == 0) return 0;
-
-    var col: usize = 0;
-    var i: usize = 0;
-    while (i < text.len and col < col_limit and col < max_w) {
-        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return error.InvalidUtf8;
-        if (i + n > text.len) return error.InvalidUtf8;
-        const cp = std.unicode.utf8Decode(text[i .. i + n]) catch return error.InvalidUtf8;
-        const cw = wc.wcwidth(cp);
-        if (cw == 0) {
-            i += n;
-            continue;
-        }
-        if (col + cw > col_limit or col + cw > max_w) break;
-
-        try frm.set(x + col, y, cp, st);
-        if (cw == 2 and col + 1 < max_w) {
-            try frm.set(x + col + 1, y, frame.Frame.wide_pad, st);
-        }
-        col += cw;
-        i += n;
-    }
-    return col;
-}
-
-// -- Visual row counting --
-
-pub fn visualRows(data_n: usize) usize {
-    // top + header + header-separator + bottom
-    var out: usize = 4;
-    out += data_n;
-    if (data_n > 1) out += data_n - 1;
-    return out;
 }
 
 // ============================================================
@@ -320,20 +211,11 @@ test "splitCells handles no trailing pipe" {
     try testing.expectEqualStrings("b", buf[1]);
 }
 
-test "computeLayout distributes widths" {
-    const lines = [_][]const u8{
-        "| Name | V |",
-        "| --- | --- |",
-        "| abcde | 1 |",
-    };
-    const layout = computeLayout(&lines, 40);
-    try testing.expectEqual(@as(usize, 2), layout.ncols);
-    try testing.expect(layout.widths[0] >= 5);
-    try testing.expect(layout.widths[1] >= 1);
-}
-
-test "visualRows counts correctly" {
-    try testing.expectEqual(@as(usize, 4), visualRows(0));
-    try testing.expectEqual(@as(usize, 5), visualRows(1));
-    try testing.expectEqual(@as(usize, 7), visualRows(2));
+test "table layout shrinks wide columns or falls back when they cannot fit" {
+    var layout = Layout{ .ncols = 2, .widths = @splat(0) };
+    layout.widths[0] = 12;
+    layout.widths[1] = 1;
+    try testing.expect(layout.fit(13));
+    try testing.expectEqualSlices(usize, &.{ 5, 1 }, layout.widths[0..2]);
+    try testing.expect(!layout.fit(9));
 }

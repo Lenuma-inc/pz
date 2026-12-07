@@ -252,7 +252,7 @@ fn renderCodeLine(frm: *frame.Frame, x: usize, y: usize, line: []const u8, max_w
 
 // -- Inline renderer --
 
-fn renderInline(frm: *frame.Frame, x: usize, y: usize, text: []const u8, max_w: usize, base_st: frame.Style) Renderer.RenderError!usize {
+pub fn renderInline(frm: *frame.Frame, x: usize, y: usize, text: []const u8, max_w: usize, base_st: frame.Style) Renderer.RenderError!usize {
     if (max_w == 0) return 0;
 
     var col: usize = 0;

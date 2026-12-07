@@ -604,7 +604,8 @@ pub const Transcript = struct {
             if (tbl.isTableLine(line)) {
                 if (md_wit.next()) |sep_line| {
                     if (tbl.isSepLine(sep_line)) {
-                        try renderTableBlock(ctx, md, b, line, sep_line, &md_wit, &pending_md);
+                        const table = TableBlock.collect(line, sep_line, &md_wit, &pending_md);
+                        _ = try table.visit(self.alloc, ctx.text_w, b.st, ctx);
                         continue;
                     }
                     pending_md = sep_line;
@@ -639,87 +640,6 @@ pub const Transcript = struct {
             const y = ctx.rect.y + ctx.row;
             if (!b.st.bg.isDefault()) try fillBgRow(ctx.frm, ctx.rect.x, y, ctx.rect.w, b.st.bg);
             _ = try md.renderLine(ctx.frm, ctx.content_x, y, line, ctx.text_w, b.st);
-            ctx.row += 1;
-        }
-    }
-
-    fn renderTableBlock(
-        ctx: *RenderCtx,
-        md: *markdown.Renderer,
-        b: *const Block,
-        header: []const u8,
-        sep: []const u8,
-        md_wit: *MdWrapIter,
-        pending_md: *?[]const u8,
-    ) RenderError!void {
-        var table_lines_buf: [64][]const u8 = undefined;
-        var table_n: usize = 0;
-        table_lines_buf[table_n] = header;
-        table_n += 1;
-        table_lines_buf[table_n] = sep;
-        table_n += 1;
-
-        while (md_wit.next()) |tbl_line| {
-            if (!tbl.isTableLine(tbl_line)) {
-                pending_md.* = tbl_line;
-                break;
-            }
-            if (table_n < table_lines_buf.len) {
-                table_lines_buf[table_n] = tbl_line;
-                table_n += 1;
-            }
-        }
-
-        const table_lines = table_lines_buf[0..table_n];
-        const layout = tbl.computeLayout(table_lines, ctx.text_w);
-        const data_n: usize = if (table_lines.len > 2) table_lines.len - 2 else 0;
-
-        // top border
-        try emitRule(ctx, b, layout, .top);
-
-        // header row
-        if (ctx.skipped < ctx.skip) {
-            ctx.skipped += 1;
-            md.advanceSkipped(table_lines[0]);
-        } else if (ctx.row < ctx.rect.h) {
-            const y = ctx.rect.y + ctx.row;
-            if (!b.st.bg.isDefault()) try fillBgRow(ctx.frm, ctx.rect.x, y, ctx.rect.w, b.st.bg);
-            try tbl.renderRowAligned(ctx.frm, ctx.content_x, y, ctx.text_w, table_lines[0], layout, b.st, true);
-            ctx.row += 1;
-        }
-
-        // header/data separator
-        try emitRule(ctx, b, layout, .mid);
-
-        // data rows with mid-rules between them
-        var di: usize = 0;
-        while (di < data_n) : (di += 1) {
-            const data_line = table_lines[2 + di];
-            if (ctx.skipped < ctx.skip) {
-                ctx.skipped += 1;
-                md.advanceSkipped(data_line);
-            } else if (ctx.row < ctx.rect.h) {
-                const y = ctx.rect.y + ctx.row;
-                if (!b.st.bg.isDefault()) try fillBgRow(ctx.frm, ctx.rect.x, y, ctx.rect.w, b.st.bg);
-                try tbl.renderRowAligned(ctx.frm, ctx.content_x, y, ctx.text_w, data_line, layout, b.st, false);
-                ctx.row += 1;
-            }
-            if (di + 1 < data_n) {
-                try emitRule(ctx, b, layout, .mid);
-            }
-        }
-
-        // bottom border
-        try emitRule(ctx, b, layout, .bottom);
-    }
-
-    fn emitRule(ctx: *RenderCtx, b: *const Block, layout: tbl.Layout, pos: tbl.Rule) RenderError!void {
-        if (ctx.skipped < ctx.skip) {
-            ctx.skipped += 1;
-        } else if (ctx.row < ctx.rect.h) {
-            const y = ctx.rect.y + ctx.row;
-            if (!b.st.bg.isDefault()) try fillBgRow(ctx.frm, ctx.rect.x, y, ctx.rect.w, b.st.bg);
-            try tbl.renderRule(ctx.frm, ctx.content_x, y, ctx.text_w, layout, b.st, pos);
             ctx.row += 1;
         }
     }
@@ -1235,15 +1155,8 @@ fn countMdLines(alloc: std.mem.Allocator, text: []const u8, w: usize) Transcript
         if (tbl.isTableLine(line)) {
             if (it.next()) |sep_line| {
                 if (tbl.isSepLine(sep_line)) {
-                    var data_n: usize = 0;
-                    while (it.next()) |tbl_line| {
-                        if (!tbl.isTableLine(tbl_line)) {
-                            pending = tbl_line;
-                            break;
-                        }
-                        data_n += 1;
-                    }
-                    n += tbl.visualRows(data_n);
+                    const table = TableBlock.collect(line, sep_line, &it, &pending);
+                    n += try table.visit(alloc, w, .{}, null);
                     continue;
                 }
                 pending = sep_line;
@@ -1262,6 +1175,134 @@ fn countMdLines(alloc: std.mem.Allocator, text: []const u8, w: usize) Transcript
     }
     return n;
 }
+
+const TableBlock = struct {
+    header: []const u8,
+    body: MdWrapIter,
+    data_n: usize = 0,
+    scratch_w: usize,
+    sep_cols: usize,
+
+    fn collect(header: []const u8, sep: []const u8, it: *MdWrapIter, pending: *?[]const u8) TableBlock {
+        var raw: [tbl.max_cols][]const u8 = undefined;
+        var table = TableBlock{
+            .header = header,
+            .body = it.*,
+            .scratch_w = header.len,
+            .sep_cols = tbl.splitCells(sep, &raw),
+        };
+        while (it.next()) |line| {
+            if (!tbl.isTableLine(line)) {
+                pending.* = line;
+                break;
+            }
+            table.data_n += 1;
+            table.scratch_w = @max(table.scratch_w, line.len);
+        }
+        return table;
+    }
+
+    fn parseRow(scratch: *frame.Frame, line: []const u8, st: frame.Style, cells: *[tbl.max_cols][]const frame.Cell) Transcript.RenderError!usize {
+        var raw: [tbl.max_cols][]const u8 = undefined;
+        const n = tbl.splitCells(line, &raw);
+        var x: usize = 0;
+        for (raw[0..n], cells[0..n]) |text, *cell| {
+            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+            const len = try markdown.renderInline(scratch, x, 0, text, text.len, st);
+            cell.* = scratch.cells[x..][0..len];
+            x += len;
+        }
+        return n;
+    }
+
+    // Counting and painting use the same wrapped rows so scrolling can start
+    // on any continuation line, even after a resize.
+    fn visit(self: TableBlock, alloc: std.mem.Allocator, w: usize, st: frame.Style, ctx: ?*Transcript.RenderCtx) Transcript.RenderError!usize {
+        var scratch = try frame.Frame.init(alloc, self.scratch_w, 1);
+        defer scratch.deinit(alloc);
+        var layout = tbl.Layout{ .ncols = self.sep_cols, .widths = @splat(0) };
+        var cells: [tbl.max_cols][]const frame.Cell = undefined;
+        var body = self.body;
+        for (0..self.data_n + 1) |i| {
+            const line = if (i == 0) self.header else body.next().?;
+            const n = try parseRow(&scratch, line, st, &cells);
+            layout.ncols = @max(layout.ncols, n);
+            for (cells[0..n], layout.widths[0..n]) |cell, *width| width.* = @max(width.*, cell.len);
+        }
+        const aligned = layout.fit(w);
+        var sink = RowSink{ .ctx = ctx, .st = st };
+        if (aligned) try sink.rule(layout, .top);
+        body = self.body;
+        for (0..self.data_n + 1) |i| {
+            if (ctx) |c| if (c.row >= c.rect.h) break;
+            const line = if (i == 0) self.header else body.next().?;
+            var cell_st = st;
+            if (i == 0) cell_st.bold = true;
+            const n = try parseRow(&scratch, line, cell_st, &cells);
+            if (aligned) {
+                var wraps: [tbl.max_cols]CellWrapIter = undefined;
+                for (wraps[0..layout.ncols], 0..) |*wrap, col| {
+                    wrap.* = .{ .cells = if (col < n) cells[col] else &.{}, .w = layout.widths[col] };
+                }
+                while (true) {
+                    var any = false;
+                    for (wraps[0..layout.ncols], cells[0..layout.ncols]) |*wrap, *cell| {
+                        const segment = wrap.next();
+                        any = any or segment != null;
+                        cell.* = segment orelse &.{};
+                    }
+                    if (!any) break;
+                    if (try sink.nextY()) |y| {
+                        const c = ctx.?;
+                        try tbl.renderRow(c.frm, c.content_x, y, cells[0..layout.ncols], layout, st);
+                    }
+                }
+                if (i == 0 or i < self.data_n) try sink.rule(layout, .mid);
+            } else {
+                // A very narrow viewport cannot fit all columns side by side.
+                for (cells[0..n]) |cell| {
+                    var wrap = CellWrapIter{ .cells = cell, .w = w };
+                    while (wrap.next()) |segment| {
+                        if (try sink.nextY()) |y| {
+                            const c = ctx.?;
+                            for (segment, 0..) |glyph, x| try c.frm.setCell(c.content_x + x, y, glyph);
+                        }
+                    }
+                }
+                if (i < self.data_n) _ = try sink.nextY();
+            }
+        }
+        if (aligned) try sink.rule(layout, .bottom);
+        return sink.count;
+    }
+
+    const RowSink = struct {
+        ctx: ?*Transcript.RenderCtx,
+        st: frame.Style,
+        count: usize = 0,
+
+        fn nextY(self: *RowSink) Transcript.RenderError!?usize {
+            self.count += 1;
+            const ctx = self.ctx orelse return null;
+            if (ctx.skipped < ctx.skip) {
+                ctx.skipped += 1;
+                return null;
+            }
+            if (ctx.row >= ctx.rect.h) return null;
+            const y = ctx.rect.y + ctx.row;
+            if (!self.st.bg.isDefault()) try fillBgRow(ctx.frm, ctx.rect.x, y, ctx.rect.w, self.st.bg);
+            ctx.row += 1;
+            return y;
+        }
+
+        fn rule(self: *RowSink, layout: tbl.Layout, pos: tbl.Rule) Transcript.RenderError!void {
+            if (try self.nextY()) |y| {
+                const ctx = self.ctx.?;
+                try tbl.renderRule(ctx.frm, ctx.content_x, y, ctx.text_w, layout, self.st, pos);
+            }
+        }
+    };
+};
 
 // Parse links before wrapping, so every segment keeps the complete destination.
 fn renderLinkLine(alloc: std.mem.Allocator, md: *markdown.Renderer, line: []const u8, st: frame.Style) Transcript.RenderError!struct { frm: frame.Frame, n: usize } {
@@ -1916,6 +1957,41 @@ test "markdown table keeps aligned padded columns and full enclosure" {
     ).expectEqual(rows);
 }
 
+test "markdown table wraps cell text and preserves links while scrolling" {
+    const url = "https://example.com/long-destination-that-must-not-size-the-column";
+    const text = "| App | Notes |\n| --- | --- |\n| [App](" ++ url ++ ") | one two `three` four |";
+    var tr = Transcript.init(std.testing.allocator);
+    defer tr.deinit();
+    try tr.append(.{ .text = text });
+
+    var frm = try frame.Frame.init(std.testing.allocator, 20, 7);
+    defer frm.deinit(std.testing.allocator);
+    try tr.render(&frm, .{ .x = 0, .y = 0, .w = 20, .h = 7 });
+    const link = try frm.cell(3, 3);
+    try std.testing.expectEqual(@as(u21, 'A'), link.cp);
+    try std.testing.expectEqualStrings(url, link.style.link);
+    try std.testing.expectEqual(@as(u21, 't'), (try frm.cell(9, 4)).cp);
+    try std.testing.expectEqual(@as(u21, 'f'), (try frm.cell(9, 5)).cp);
+    for (3..6) |y| try std.testing.expectEqual(@as(u21, '│'), (try frm.cell(19, y)).cp);
+
+    try tr.render(&frm, .{ .x = 0, .y = 0, .w = 20, .h = 2 });
+    try std.testing.expectEqual(@as(u21, 'f'), (try frm.cell(9, 0)).cp);
+    try std.testing.expectEqual(@as(u21, '└'), (try frm.cell(1, 1)).cp);
+}
+
+test "markdown table stacks cells when the viewport is too narrow for borders" {
+    var tr = Transcript.init(std.testing.allocator);
+    defer tr.deinit();
+    try tr.append(.{ .text = "| A | B |\n| --- | --- |\n| 界 | right |" });
+
+    var frm = try frame.Frame.init(std.testing.allocator, 7, 5);
+    defer frm.deinit(std.testing.allocator);
+    try tr.render(&frm, .{ .x = 0, .y = 0, .w = 7, .h = 5 });
+    try std.testing.expectEqual(@as(u21, '界'), (try frm.cell(1, 3)).cp);
+    try std.testing.expectEqual(frame.Frame.wide_pad, (try frm.cell(2, 3)).cp);
+    try std.testing.expectEqual(@as(u21, 'r'), (try frm.cell(1, 4)).cp);
+}
+
 test "markdown wrap still wraps non-table lines" {
     var it = mdWrapIter("alpha beta gamma", 8);
     const got = try collectLines(std.testing.allocator, &it);
@@ -1970,7 +2046,7 @@ test "transcript clamps viewport within rendered table rows" {
     const r0 = try rowAscii(&frm, 0, raw[0..]);
     try std.testing.expect(std.mem.trim(u8, r0, " ").len != 0);
     const r1 = try rowAscii(&frm, 1, raw[0..]);
-    try std.testing.expect(std.mem.indexOf(u8, r1, "r62") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1, "r70") != null);
     const r2 = try rowAscii(&frm, 2, raw[0..]);
     try std.testing.expect(std.mem.trim(u8, r2, " ").len != 0);
 }
