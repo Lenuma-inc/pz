@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+### Breaking changes
+- OpenAI authentication now uses Sign in with ChatGPT and the Codex backend.
+- MCP tools are discovered on demand through `mcp` and invoked through `mcp_call` instead of being exposed directly. Use `codemode` to sequence MCP calls with the usual approvals.
+- Building pz now requires Zig 0.17.0 or later.
+
+### Added
+- Embedded guides via `pz --docs` and live integration reload via `/reload`.
+- Structural edits, hashline edits, checkpoints and rewind, persistent evaluation, debugger integration, and optional tool discovery through `xdev`.
+- Specialized web handlers for package registries, documentation, forums, and ALT Linux tasks.
+- Codex quota in the TUI footer and progress reporting for swarm workers.
+
+### Changed
+- Sessions default to `~/.pz/sessions/`, and `pz --continue` selects sessions from the current working directory. To keep older checkout-local sessions in the shared history, close pz and move their `.jsonl` files from `./.pz/sessions/` without overwriting existing files.
+- File writes outside the workspace require one-time approval; manual workspace edits are directed through tools that show diffs.
+- The TUI caches transcript block heights, displays user prompts as plain text, and wraps Markdown table cells instead of clipping them.
+
+### Fixed
+- Build provider request headers after OAuth refresh, reuse existing logins, and handle invalid UTF-8 in provider responses.
+- Allow swarm cancellation while workers are waiting for providers.
+- Prevent crashes on oversized attachment paths and integer overflow when parsing `env -u`.
+
 ## [0.12.2] - 2026-11-20
 
 ### Fixed
