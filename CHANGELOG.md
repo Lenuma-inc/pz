@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-14
+
+### Added
+- Added `gpt-6.3-astra` to the OpenAI model catalog.
+
 ## [0.13.0] - 2026-12-09
 
 ### Breaking changes
