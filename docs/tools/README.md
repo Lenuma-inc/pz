@@ -75,6 +75,7 @@ If an anchor is stale, reread the range before retrying.
 
 | Tool | Workflow |
 | --- | --- |
+| `code_search` | Find candidate file ranges by domain terms and related identifiers, without an external model. |
 | `ast_grep` | Search one file for a syntactic match with `ast-grep` on PATH. |
 | `ast_edit` | Preview a replacement, review its diff, then repeat the arguments with the returned `preview_id` to apply. |
 | `eval` | Run a persistent JavaScript or isolated Python cell. Use `reset: true` to clear that kernel. Python uses `python3` and `bubblewrap`. |
@@ -82,6 +83,23 @@ If an anchor is stale, reread the range before retrying.
 | `checkpoint`, `rewind` | Mark exploration with a `goal`, then pass a concise `report` to replace that exploration in model context during the same turn. Session history and file changes are retained. |
 
 Read the live schema using `xdev describe` before calling these tools.
+
+For point navigation, start with `grep` when you know the spelling. When you
+know only the behavior, query the local code index first:
+
+```json
+{"op":"call","name":"code_search","args":{"query":"verify session credentials","glob":"*.zig","limit":6}}
+```
+
+`code_search` uses the same `fd` dependency as `find`. It ranks short line
+ranges by identifier matches and term co-occurrence within the repository.
+It does not install Semble, download models, or send code outside the machine.
+An index is built per query and bounded to 512 files, 2,048 ranges and 64 KiB
+per file; narrow with `glob` if the tool reports a partial index. Related
+ranges are candidates, not confirmed callers. Verify them with scoped `grep`
+or a short `read`, then use LSP definitions, references, or call hierarchy to
+follow the actual symbols. `grep` with `column: true` returns 1-based byte
+columns; LSP positions use 1-based UTF-16 columns.
 
 To define a new tool, use the [plugin API](../PLUGINS.md) or
 `pz --docs=plugins`.

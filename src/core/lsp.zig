@@ -642,9 +642,11 @@ pub const Manager = struct {
             var result = response.value.object.get("result") orelse return error.LspInvalidResponse;
             var calls: ?std.json.Parsed(std.json.Value) = null;
             defer if (calls) |c| c.deinit();
+            var prepared: std.json.Value = .null;
             if (args.operation == .incomingCalls or args.operation == .outgoingCalls) {
                 if (result != .array or result.array.items.len == 0) continue;
-                calls = try client.request(self.alloc, if (args.operation == .incomingCalls) "callHierarchy/incomingCalls" else "callHierarchy/outgoingCalls", .{ .item = result.array.items[0] });
+                prepared = result.array.items[0];
+                calls = try client.request(self.alloc, if (args.operation == .incomingCalls) "callHierarchy/incomingCalls" else "callHierarchy/outgoingCalls", .{ .item = prepared });
                 if (calls.?.value != .object or calls.?.value.object.get("error") != null) return error.LspRequestFailed;
                 result = calls.?.value.object.get("result") orelse return error.LspInvalidResponse;
             }
@@ -654,6 +656,7 @@ pub const Manager = struct {
             switch (args.operation) {
                 .symbolSource => try formatSymbolSource(&out.writer, result, args.query, text, args.filePath, &remaining, 0),
                 .codeActions => try formatCodeActions(&out.writer, result),
+                .incomingCalls, .outgoingCalls => try formatCalls(&out.writer, result, args.operation == .incomingCalls, prepared, args.filePath, self.root_uri, &remaining),
                 else => try formatResult(&out.writer, result, args.filePath, self.root_uri, &remaining, 0),
             }
             if (remaining == 0) try out.writer.writeAll("… result limit reached; narrow the query.\n");
@@ -685,6 +688,47 @@ fn formatLocation(writer: *std.Io.Writer, uri: std.json.Value, range: std.json.V
     if (line == .integer and line.integer >= 0 and line.integer < std.math.maxInt(i64)) {
         try writer.print(":{d}", .{line.integer + 1});
         if (character == .integer and character.integer >= 0 and character.integer < std.math.maxInt(i64)) try writer.print(":{d}", .{character.integer + 1});
+    }
+}
+
+fn formatCalls(writer: *std.Io.Writer, calls: std.json.Value, incoming: bool, source: std.json.Value, path: []const u8, root_uri: []const u8, remaining: *usize) !void {
+    if (calls != .array) return;
+    for (calls.array.items) |call| {
+        if (remaining.* == 0) return;
+        const target = field(call, if (incoming) "from" else "to");
+        if (target != .object) continue;
+        try formatResult(writer, target, path, root_uri, remaining, 0);
+        const sites = field(call, "fromRanges");
+        const uri = field(if (incoming) target else source, "uri");
+        if (sites != .array or uri != .string) continue;
+        const displayed = @min(sites.array.items.len, 3);
+        for (sites.array.items[0..displayed]) |site| {
+            try writer.writeAll("  call at ");
+            try formatLocation(writer, uri, site, path, root_uri);
+            try writer.writeByte('\n');
+        }
+        if (sites.array.items.len > displayed) try writer.print("  … {d} more call sites\n", .{sites.array.items.len - displayed});
+    }
+}
+
+test "call hierarchy shows bounded site locations in the caller file" {
+    const alloc = std.testing.allocator;
+    const root = "file:///workspace";
+    const item = "{\"name\":\"neighbor\",\"uri\":\"file:///workspace/neighbor.zig\",\"selectionRange\":{\"start\":{\"line\":1,\"character\":2}}}";
+    const site = "{\"start\":{\"line\":9,\"character\":4}}";
+    const sites = ",\"fromRanges\":[" ++ site ++ "," ++ site ++ "," ++ site ++ "," ++ site ++ "]}]";
+    const source = try std.json.parseFromSlice(std.json.Value, alloc, "{\"uri\":\"file:///workspace/source.zig\"}", .{});
+    defer source.deinit();
+    inline for (.{ true, false }) |incoming| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, (if (incoming) "[{\"from\":" else "[{\"to\":") ++ item ++ sites, .{});
+        defer parsed.deinit();
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var remaining: usize = 1;
+        try formatCalls(&out.writer, parsed.value, incoming, source.value, "query.zig", root, &remaining);
+        const location = if (incoming) "  call at neighbor.zig:10:5\n" else "  call at source.zig:10:5\n";
+        try std.testing.expectEqualStrings("neighbor.zig:2:3 neighbor\n" ++ location ++ location ++ location ++ "  … 1 more call sites\n", out.written());
+        try std.testing.expectEqual(@as(usize, 0), remaining);
     }
 }
 
@@ -750,9 +794,6 @@ fn formatResult(writer: *std.Io.Writer, value: std.json.Value, path: []const u8,
     if (contents != .null) return formatResult(writer, contents, path, root_uri, remaining, depth + 1);
     const text = field(value, "value");
     if (text == .string) return formatResult(writer, text, path, root_uri, remaining, depth + 1);
-    var target = field(value, "from");
-    if (target == .null) target = field(value, "to");
-    if (target != .null) return formatResult(writer, target, path, root_uri, remaining, depth + 1);
     const location = field(value, "location");
     const node = if (location == .object) location else value;
     var uri = field(node, "uri");

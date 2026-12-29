@@ -98,7 +98,7 @@ pub const CancelSrc = struct {
 /// Keep the common tools visible and defer detailed schemas for optional tools.
 pub fn isDeferred(entry: Entry) bool {
     return entry.origin == .plugin or (entry.origin == .native and switch (entry.kind) {
-        .mcp => std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug"),
+        .mcp => std.mem.eql(u8, entry.name, "code_search") or std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug"),
         .github, .ffmpeg, .lsp => true,
         else => false,
     });
@@ -178,6 +178,8 @@ pub const Call = struct {
         pattern: []const u8,
         path: []const u8 = ".",
         ignore_case: bool = false,
+        files_only: bool = false,
+        column: bool = false,
         glob: []const u8 = "*",
         max_results: u32 = 40,
     };

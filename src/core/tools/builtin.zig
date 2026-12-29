@@ -281,7 +281,9 @@ const grep_params = [_]tools.Tool.Param{
     .{ .name = "pattern", .ty = .string, .required = true, .desc = "Regular expression to match in file lines" },
     .{ .name = "path", .ty = .string, .required = false, .desc = "File or root directory to search" },
     .{ .name = "ignore_case", .ty = .bool, .required = false, .desc = "Case-insensitive matching" },
-    .{ .name = "max_results", .ty = .int, .required = false, .desc = "Maximum matches to return (default 40); narrow searches before increasing" },
+    .{ .name = "files_only", .ty = .bool, .required = false, .desc = "Return matching paths once each, without matching lines" },
+    .{ .name = "column", .ty = .bool, .required = false, .desc = "Include the first match's 1-based byte column per line; not a UTF-16 LSP position" },
+    .{ .name = "max_results", .ty = .int, .required = false, .desc = "Maximum matching lines, or paths in files_only mode (default 40); narrow searches before increasing" },
 };
 
 const find_params = [_]tools.Tool.Param{
@@ -480,7 +482,7 @@ pub const Runtime = struct {
     eval_python: ?@import("../mcp.zig").LocalWorker = null,
     debugger: ?@import("../mcp.zig").LocalWorker = null,
     worker_sid: ?[]u8 = null,
-    combined: [27 + @import("../plugins.zig").max_tools]tools.Entry = undefined,
+    combined: [28 + @import("../plugins.zig").max_tools]tools.Entry = undefined,
 
     const DispatchBind = tools.Dispatch.Bind(Runtime, dispatchRun);
 
@@ -536,6 +538,8 @@ pub const Runtime = struct {
             len += 1;
         }
         if (!self.sandbox_locked and (self.tool_mask & mask_read) != 0) {
+            self.combined[len] = self.optionalEntry("code_search", "Find likely implementation locations from domain terms using local lexical and co-occurrence vectors. Returns ranked file ranges, not usages. No model or network required. Verify exact text with grep; follow definitions and references with LSP.", @import("code_search.zig").schema, false);
+            len += 1;
             self.combined[len] = self.optionalEntry("ast_grep", "Find syntactic matches in one file using ast-grep.", ast_grep_schema, false);
             len += 1;
             if ((self.tool_mask & mask_edit) != 0) {
@@ -619,7 +623,7 @@ pub const Runtime = struct {
         errdefer manager.destroy();
         const base = self.registry();
         for (manager.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug") or std.mem.eql(u8, entry.name, "xdev") or std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "checkpoint") or std.mem.eql(u8, entry.name, "rewind") or base.byName(entry.name) != null) return error.DuplicatePluginTool;
+            if (std.mem.eql(u8, entry.name, "eval") or std.mem.eql(u8, entry.name, "debug") or std.mem.eql(u8, entry.name, "xdev") or std.mem.eql(u8, entry.name, "code_search") or std.mem.eql(u8, entry.name, "ast_grep") or std.mem.eql(u8, entry.name, "ast_edit") or std.mem.eql(u8, entry.name, "checkpoint") or std.mem.eql(u8, entry.name, "rewind") or base.byName(entry.name) != null) return error.DuplicatePluginTool;
         }
         self.plugins = manager;
         errdefer self.plugins = null;
@@ -1262,6 +1266,10 @@ pub const Runtime = struct {
     }
 
     fn runMcp(self: *Runtime, call: tools.Call) !tools.Result {
+        if (std.mem.eql(u8, call.args.mcp.name, "code_search")) {
+            if (self.sandbox_locked or (self.tool_mask & mask_read) == 0) return error.PolicyDenied;
+            return @import("code_search.zig").run(self.alloc, call, @min(self.max_bytes, text_max_bytes));
+        }
         if (std.mem.eql(u8, call.args.mcp.name, "eval")) return self.runEval(call);
         if (std.mem.eql(u8, call.args.mcp.name, "debug")) return self.runDebug(call);
         if (std.mem.eql(u8, call.args.mcp.name, "ast_grep") or std.mem.eql(u8, call.args.mcp.name, "ast_edit")) return self.runAst(call);

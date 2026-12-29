@@ -154,6 +154,46 @@ test "basic tools: bounded source output and search defaults avoid context dumps
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, expanded.out[0].chunk, "\n"));
 }
 
+test "basic tools: code search finds candidate ranges and grep confirms byte coordinates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd = try guard.CwdGuard.enter(tmp.dir);
+    defer cwd.deinit();
+    var rt = builtin.Runtime.init(.{ .alloc = alloc });
+    defer rt.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.zig", .data = "é verifyCredentials session_token\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other.txt", .data = "verifyCredentials session_token\n" });
+    const call: tools.Call = .{ .id = "search", .kind = .mcp, .src = .model, .at_ms = 1, .args = .{ .mcp = .{
+        .name = "code_search",
+        .arguments = "{\"query\":\"verify credentials\",\"glob\":\"*.zig\",\"limit\":1}",
+    } } };
+    const found = try rt.registry().run("code_search", call, noop.sink());
+    defer rt.deinitResult(found);
+    try std.testing.expectEqualStrings("auth.zig:1-1\n", found.out[0].chunk);
+    const exact = try run(&rt, .grep, .{ .grep = .{ .path = "auth.zig", .pattern = "verifyCredentials", .column = true } });
+    defer rt.deinitResult(exact);
+    try std.testing.expectEqualStrings("auth.zig:1:4:é verifyCredentials session_token\n", exact.out[0].chunk);
+}
+
+test "basic tools: grep files_only returns matching paths once and caps paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd = try guard.CwdGuard.enter(tmp.dir);
+    defer cwd.deinit();
+    var rt = builtin.Runtime.init(.{ .alloc = alloc });
+    defer rt.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "needle\nneedle\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.txt", .data = "different\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.txt", .data = "needle\n" });
+    const found = try run(&rt, .grep, .{ .grep = .{ .path = ".", .pattern = "needle", .files_only = true } });
+    defer rt.deinitResult(found);
+    const paths = found.out[0].chunk;
+    try std.testing.expect(std.mem.eql(u8, paths, "a.txt\nc.txt\n") or std.mem.eql(u8, paths, "c.txt\na.txt\n"));
+    const capped = try run(&rt, .grep, .{ .grep = .{ .path = ".", .pattern = "needle", .files_only = true, .max_results = 1 } });
+    defer rt.deinitResult(capped);
+    try std.testing.expect(std.mem.eql(u8, capped.out[0].chunk, "a.txt\n") or std.mem.eql(u8, capped.out[0].chunk, "c.txt\n"));
+}
+
 test "basic tools: grep previews long matching lines without dumping files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

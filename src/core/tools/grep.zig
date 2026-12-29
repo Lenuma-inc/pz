@@ -197,11 +197,11 @@ fn grepFile(
     };
     defer file.close(sys.io);
 
-    const count = std.fmt.allocPrint(self.alloc, "{d}", .{args.max_results - hit_ct.*}) catch return error.OutOfMemory;
+    const count = std.fmt.allocPrint(self.alloc, "{d}", .{if (args.files_only) 1 else args.max_results - hit_ct.*}) catch return error.OutOfMemory;
     defer self.alloc.free(count);
     const result = shared.runFile(self.alloc, file, &.{
-        "rg",                                                          "--no-config", "--line-number", "--no-heading", "--color", "never", "--max-columns", "240", "--max-columns-preview", "--max-count", count,
-        if (args.ignore_case) "--ignore-case" else "--case-sensitive", "--regexp",    args.pattern,
+        "rg",                                                          "--no-config",                                                       "--line-number", "--no-heading", "--color", "never", "--max-columns", "240", "--max-columns-preview", "--max-count", count,
+        if (args.ignore_case) "--ignore-case" else "--case-sensitive", if (args.column and !args.files_only) "--column" else "--no-column", "--regexp",      args.pattern,
     }, self.max_bytes + 4096) catch |err| return shared.mapFsErr(err);
     defer self.alloc.free(result.stdout);
     defer self.alloc.free(result.stderr);
@@ -213,6 +213,13 @@ fn grepFile(
             else => return error.Io,
         },
         else => return error.Io,
+    }
+    if (args.files_only) {
+        if (result.stdout.len == 0) return;
+        try acc.append(rel_path);
+        try acc.append("\n");
+        hit_ct.* += 1;
+        return;
     }
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
     while (lines.next()) |line| {
