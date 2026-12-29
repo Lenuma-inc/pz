@@ -164,7 +164,7 @@ pub fn validate(value: std.json.Value) !void {
 }
 
 pub const Args = struct {
-    operation: enum { diagnostics, goToDefinition, typeDefinition, documentHighlight, findReferences, hover, documentSymbol, symbolSource, codeActions, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, outgoingCalls },
+    operation: enum { diagnostics, goToDefinition, typeDefinition, documentHighlight, findReferences, symbolReferences, hover, documentSymbol, symbolSource, codeActions, workspaceSymbol, goToImplementation, prepareCallHierarchy, incomingCalls, outgoingCalls },
     filePath: []const u8,
     line: u32 = 1,
     character: u32 = 1,
@@ -458,7 +458,7 @@ pub const Manager = struct {
             .rootUri = client.root_uri,
             .initializationOptions = def.initialization,
             .workspaceFolders = .{.{ .uri = client.root_uri, .name = "workspace" }},
-            .capabilities = .{ .textDocument = .{ .publishDiagnostics = .{ .versionSupport = true }, .diagnostic = .{ .dynamicRegistration = false } } },
+            .capabilities = .{ .textDocument = .{ .publishDiagnostics = .{ .versionSupport = true }, .diagnostic = .{ .dynamicRegistration = false }, .documentSymbol = .{ .hierarchicalDocumentSymbolSupport = true } } },
         });
         defer response.deinit();
         if (response.value != .object or response.value.object.get("result") == null) return error.LspInitializeFailed;
@@ -599,6 +599,10 @@ pub const Manager = struct {
         const text = try readFileAlloc(self.alloc, args.filePath);
         defer self.alloc.free(text);
         if (args.operation == .symbolSource and args.query.len == 0) return error.InvalidLspSymbol;
+        if (args.operation == .symbolReferences) {
+            var parts = std.mem.splitScalar(u8, args.query, '/');
+            while (parts.next()) |part| if (part.len == 0) return error.InvalidLspSymbol;
+        }
         self.startForFile(args.filePath);
         self.touchFile(args.filePath);
         if (args.operation == .diagnostics) {
@@ -630,7 +634,7 @@ pub const Manager = struct {
                 }),
                 .findReferences => try client.request(self.alloc, "textDocument/references", .{ .textDocument = params.textDocument, .position = params.position, .context = .{ .includeDeclaration = true } }),
                 .hover => try client.request(self.alloc, "textDocument/hover", params),
-                .documentSymbol, .symbolSource => try client.request(self.alloc, "textDocument/documentSymbol", .{ .textDocument = params.textDocument }),
+                .documentSymbol, .symbolSource, .symbolReferences => try client.request(self.alloc, "textDocument/documentSymbol", .{ .textDocument = params.textDocument }),
                 .workspaceSymbol => try client.request(self.alloc, "workspace/symbol", .{ .query = args.query }),
                 .goToImplementation => try client.request(self.alloc, "textDocument/implementation", params),
                 .prepareCallHierarchy, .incomingCalls, .outgoingCalls => try client.request(self.alloc, "textDocument/prepareCallHierarchy", params),
@@ -640,15 +644,26 @@ pub const Manager = struct {
             if (response.value != .object) return error.LspInvalidResponse;
             if (response.value.object.get("error") != null) return error.LspRequestFailed;
             var result = response.value.object.get("result") orelse return error.LspInvalidResponse;
-            var calls: ?std.json.Parsed(std.json.Value) = null;
-            defer if (calls) |c| c.deinit();
+            var followup: ?std.json.Parsed(std.json.Value) = null;
+            defer if (followup) |r| r.deinit();
             var prepared: std.json.Value = .null;
             if (args.operation == .incomingCalls or args.operation == .outgoingCalls) {
                 if (result != .array or result.array.items.len == 0) continue;
                 prepared = result.array.items[0];
-                calls = try client.request(self.alloc, if (args.operation == .incomingCalls) "callHierarchy/incomingCalls" else "callHierarchy/outgoingCalls", .{ .item = prepared });
-                if (calls.?.value != .object or calls.?.value.object.get("error") != null) return error.LspRequestFailed;
-                result = calls.?.value.object.get("result") orelse return error.LspInvalidResponse;
+                followup = try client.request(self.alloc, if (args.operation == .incomingCalls) "callHierarchy/incomingCalls" else "callHierarchy/outgoingCalls", .{ .item = prepared });
+            } else if (args.operation == .symbolReferences) {
+                var matched: ?std.json.Value = null;
+                try resolveDocumentSymbol(result, args.query, std.mem.indexOfScalar(u8, args.query, '/') == null, &matched, 0);
+                const symbol = matched orelse {
+                    try out.writer.print("{s}: Symbol not found in {s}.\n", .{ client.def.name, args.filePath });
+                    continue;
+                };
+                const position = try symbolPosition(symbol);
+                followup = try client.request(self.alloc, "textDocument/references", .{ .textDocument = params.textDocument, .position = position, .context = .{ .includeDeclaration = true } });
+            }
+            if (followup) |r| {
+                if (r.value != .object or r.value.object.get("error") != null) return error.LspRequestFailed;
+                result = r.value.object.get("result") orelse return error.LspInvalidResponse;
             }
             try out.writer.print("{s}:\n", .{client.def.name});
             const before = out.written().len;
@@ -674,6 +689,60 @@ pub const Manager = struct {
 
 fn field(value: std.json.Value, name: []const u8) std.json.Value {
     return if (value == .object) value.object.get(name) orelse .null else .null;
+}
+
+fn resolveDocumentSymbol(symbols: std.json.Value, query: []const u8, anywhere: bool, match: *?std.json.Value, depth: usize) error{ LspSymbolNestingLimit, LspAmbiguousSymbol }!void {
+    if (symbols != .array or symbols.array.items.len == 0) return;
+    if (depth == 64) return error.LspSymbolNestingLimit;
+    const separator = std.mem.indexOfScalar(u8, query, '/') orelse query.len;
+    for (symbols.array.items) |symbol| {
+        const name = field(symbol, "name");
+        const children = field(symbol, "children");
+        if (name == .string and std.mem.eql(u8, name.string, query[0..separator])) {
+            if (separator == query.len) {
+                if (match.* != null) return error.LspAmbiguousSymbol;
+                match.* = symbol;
+            } else {
+                try resolveDocumentSymbol(children, query[separator + 1 ..], false, match, depth + 1);
+            }
+        }
+        if (anywhere) try resolveDocumentSymbol(children, query, true, match, depth + 1);
+    }
+}
+
+test "LSP resolves a qualified symbol without guessing ambiguous or flat positions" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"name":"Client","children":[{"name":"connect","selectionRange":{"start":{"line":5,"character":8}}}]},
+        \\ {"name":"Server","children":[{"name":"connect","selectionRange":{"start":{"line":14,"character":11}}}]},
+        \\ {"name":"flat","location":{"range":{"start":{"line":0,"character":0}}}}]
+    , .{});
+    defer parsed.deinit();
+    var found: ?std.json.Value = null;
+    try std.testing.expectError(error.LspAmbiguousSymbol, resolveDocumentSymbol(parsed.value, "connect", true, &found, 0));
+    found = null;
+    try resolveDocumentSymbol(parsed.value, "Server/connect", false, &found, 0);
+    const position = try symbolPosition(found orelse return error.TestExpectedSymbol);
+    try std.testing.expectEqual(SymbolPosition{ .line = 14, .character = 11 }, position);
+    found = null;
+    try resolveDocumentSymbol(parsed.value, "Client/disconnect", false, &found, 0);
+    try std.testing.expect(found == null);
+    try resolveDocumentSymbol(parsed.value, "flat", true, &found, 0);
+    try std.testing.expectError(error.LspSymbolPositionUnavailable, symbolPosition(found orelse return error.TestExpectedSymbol));
+}
+
+const SymbolPosition = struct { line: u32, character: u32 };
+
+fn symbolPosition(symbol: std.json.Value) !SymbolPosition {
+    // SymbolInformation.location.range may cover the entire declaration;
+    // without selectionRange its start is not a reliable reference position.
+    const start = field(field(symbol, "selectionRange"), "start");
+    const line = field(start, "line");
+    const character = field(start, "character");
+    if (line != .integer or character != .integer) return error.LspSymbolPositionUnavailable;
+    return .{
+        .line = std.math.cast(u32, line.integer) orelse return error.InvalidLspPosition,
+        .character = std.math.cast(u32, character.integer) orelse return error.InvalidLspPosition,
+    };
 }
 
 fn formatLocation(writer: *std.Io.Writer, uri: std.json.Value, range: std.json.Value, path: []const u8, root_uri: []const u8) !void {
