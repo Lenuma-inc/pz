@@ -2980,6 +2980,8 @@ fn runTui(
     var sys_prompt: ?[]const u8 = sys_prompt_arg;
     var sys_prompt_owned: ?[]u8 = null;
     defer if (sys_prompt_owned) |s| alloc.free(s);
+    var goal: GoalMode = .{};
+    defer goal.deinit(alloc);
 
     // Model cycle list: from config or default
     const cfg_models = run_cmd.cfg.enabled_models;
@@ -3221,7 +3223,9 @@ fn runTui(
         var init_cmd_writer = std.Io.Writer.Allocating.init(alloc);
         defer init_cmd_writer.deinit();
         if (std.mem.startsWith(u8, prompt, "/model")) try lazy_catalog.ensure(model);
-        const cmd = try handleSlashCommand(
+        const goal_prompt = try goal.handle(alloc, prompt, sid.*, false, pol, tools_rt, &init_cmd_writer.writer);
+        defer if (goal_prompt) |text| alloc.free(text);
+        const cmd: CmdRes = if (goal_prompt) |text| (if (text.len == 0) .handled else .unhandled) else try handleSlashCommand(
             alloc,
             prompt,
             sid,
@@ -3305,7 +3309,7 @@ fn runTui(
             try ui.setProvider(provider_label);
         }
         if (cmd == .unhandled) {
-            try ui.tr.userText(prompt);
+            try ui.tr.userText(goal_prompt orelse prompt);
             ui.tr.scrollToBottom();
             try ui.draw(out);
             if (is_tty and !watcher.start()) try ui.tr.infoText("[ESC cancel unavailable]");
@@ -3313,7 +3317,7 @@ fn runTui(
             try lazy_catalog.ensureForInference(model, provider_label, run_cmd.cfg.provider_cmd != null);
             try tctx.run(.{
                 .sid = sid.*,
-                .prompt = prompt,
+                .prompt = goal_prompt orelse prompt,
                 .model = model,
                 .provider_label = provider_label,
                 .provider_opts = popts,
@@ -3403,6 +3407,7 @@ fn runTui(
         defer codex_footer.deinit();
         const show_codex_footer = run_cmd.cfg.provider_cmd == null and pol.allowsCmd("usage");
         while (true) {
+            goal.sync(alloc, sid.*);
             if (show_codex_footer and codex_footer.tick(&ui.panels)) try ui.draw(out);
             try maybeShowVersionUpdate(alloc, &ui, &ver_check, &ver_notice_done, out);
             if (tui_term.pollResize()) {
@@ -3669,7 +3674,9 @@ fn runTui(
                             var cmd_writer = std.Io.Writer.Allocating.init(alloc);
                             defer cmd_writer.deinit();
                             if (std.mem.startsWith(u8, prompt, "/model")) if (!live_turn.isRunning()) try lazy_catalog.ensure(model);
-                            const cmd = try handleSlashCommand(
+                            const goal_prompt = try goal.handle(alloc, prompt, sid.*, live_turn.isRunning(), pol, tools_rt, &cmd_writer.writer);
+                            defer if (goal_prompt) |text| alloc.free(text);
+                            const cmd: CmdRes = if (goal_prompt) |text| (if (text.len == 0) .handled else .unhandled) else try handleSlashCommand(
                                 alloc,
                                 prompt,
                                 sid,
@@ -3873,7 +3880,7 @@ fn runTui(
 
                             try lazy_catalog.ensureForInference(model, provider_label, run_cmd.cfg.provider_cmd != null);
 
-                            try startLiveTurnWithPrompt(&live_turn, &live_tctx, &ui, sid.*, prompt, model, provider_label, popts, sys_prompt, auto_compact_on, &retried_overflow);
+                            try startLiveTurnWithPrompt(&live_turn, &live_tctx, &ui, sid.*, goal_prompt orelse prompt, model, provider_label, popts, sys_prompt, auto_compact_on, &retried_overflow);
                             try ui.draw(out);
                         },
                         .cancel => {
@@ -4217,6 +4224,7 @@ fn runTui(
         var cmd_ct: usize = 0;
         while (try readLineAlloc(alloc, in, 64 * 1024)) |raw_line| {
             defer alloc.free(raw_line);
+            goal.sync(alloc, sid.*);
             try maybeShowVersionUpdate(alloc, &ui, &ver_check, &ver_notice_done, out);
 
             if (tui_term.pollResize()) {
@@ -4232,7 +4240,12 @@ fn runTui(
             if (trimmed.len == 0) continue;
 
             if (std.mem.startsWith(u8, trimmed, "/model")) try lazy_catalog.ensure(model);
-            const cmd = try handleSlashCommand(
+            var goal_writer = std.Io.Writer.Allocating.init(alloc);
+            defer goal_writer.deinit();
+            const goal_prompt = try goal.handle(alloc, trimmed, sid.*, false, pol, tools_rt, &goal_writer.writer);
+            defer if (goal_prompt) |text| alloc.free(text);
+            if (goal_writer.written().len > 0) try infoTextSafe(alloc, &ui, goal_writer.written());
+            const cmd: CmdRes = if (goal_prompt) |text| (if (text.len == 0) .handled else .unhandled) else try handleSlashCommand(
                 alloc,
                 trimmed,
                 sid,
@@ -4305,7 +4318,7 @@ fn runTui(
 
             try tctx.run(.{
                 .sid = sid.*,
-                .prompt = trimmed,
+                .prompt = goal_prompt orelse trimmed,
                 .model = model,
                 .provider_label = provider_label,
                 .provider_opts = popts,
@@ -5306,6 +5319,94 @@ fn runRpcLogout(
     return std.fmt.allocPrint(alloc, "logged out of {s}\n", .{core.providers.auth.providerName(prov)});
 }
 
+const GoalMode = struct {
+    sid: ?[]u8 = null,
+    objective: ?[]u8 = null,
+
+    fn deinit(self: *GoalMode, alloc: std.mem.Allocator) void {
+        if (self.sid) |sid| alloc.free(sid);
+        if (self.objective) |text| alloc.free(text);
+        self.* = .{};
+    }
+
+    fn sync(self: *GoalMode, alloc: std.mem.Allocator, sid: []const u8) void {
+        if (self.sid) |old| if (!std.mem.eql(u8, old, sid)) self.deinit(alloc);
+    }
+
+    // Null means ordinary input; an empty slice means a local command.
+    // A non-empty owned slice is submitted through the normal turn path.
+    fn handle(
+        self: *GoalMode,
+        alloc: std.mem.Allocator,
+        line: []const u8,
+        sid: []const u8,
+        busy: bool,
+        pol: *const RuntimePolicy,
+        runtime: *core.tools.builtin.Runtime,
+        out: *std.Io.Writer,
+    ) !?[]u8 {
+        const end = std.mem.indexOfAny(u8, line, " \t\r\n") orelse line.len;
+        if (!std.mem.eql(u8, line[0..end], "/goal")) return null;
+        self.sync(alloc, sid);
+        if (!pol.allowsCmd("goal")) {
+            try out.writeAll("blocked by policy: /goal\n");
+            return try alloc.alloc(u8, 0);
+        }
+        if (busy) {
+            try out.writeAll("Wait for the current response before using /goal.\n");
+            return try alloc.alloc(u8, 0);
+        }
+        const arg = std.mem.trim(u8, line[end..], " \t\r\n");
+        if (arg.len == 0 or std.mem.eql(u8, arg, "status")) {
+            if (self.objective) |text| {
+                try out.print("Goal: {s}\n", .{text});
+                const tasks = try std.json.parseFromSlice([]core.tools.Call.TodoItem, alloc, runtime.tasks.json orelse "[]", .{});
+                defer tasks.deinit();
+                if (tasks.value.len == 0) try out.writeAll("No todo items yet.\n");
+                for (tasks.value) |item| try out.print("[{s}] {s}\n", .{ @tagName(item.status), item.content });
+            } else {
+                try out.writeAll("No active goal. Start one with /goal <objective>.\n");
+            }
+            return try alloc.alloc(u8, 0);
+        }
+        if (std.mem.eql(u8, arg, "clear")) {
+            if (self.objective != null) {
+                self.deinit(alloc);
+                runtime.tasks.deinit(runtime.alloc);
+                try out.writeAll("Goal and its todo list cleared.\n");
+            } else try out.writeAll("No active goal.\n");
+            return try alloc.alloc(u8, 0);
+        }
+        const continuing = std.mem.eql(u8, arg, "continue");
+        const objective = if (continuing) self.objective orelse {
+            try out.writeAll("No active goal. Start one with /goal <objective>.\n");
+            return try alloc.alloc(u8, 0);
+        } else arg;
+        if ((runtime.tool_mask & core.tools.builtin.mask_todo) == 0) {
+            try out.writeAll("Goal mode requires the todo tool to be enabled.\n");
+            return try alloc.alloc(u8, 0);
+        }
+        const prompt = try std.fmt.allocPrint(alloc,
+            "{s} this goal using the todo tool. {s} Keep the list accurate as you work. Continue through the actionable steps until the goal is verified or you are blocked; report any remaining work honestly.\n\nGoal: {s}",
+            .{
+                if (continuing) "Continue" else "Work toward",
+                if (continuing) "Read the existing todo list and resume unfinished work." else "Create a short, actionable todo list before starting.",
+                objective,
+            },
+        );
+        errdefer alloc.free(prompt);
+        if (!continuing) {
+            const owned_sid = try alloc.dupe(u8, sid);
+            errdefer alloc.free(owned_sid);
+            const owned_objective = try alloc.dupe(u8, objective);
+            self.deinit(alloc);
+            self.* = .{ .sid = owned_sid, .objective = owned_objective };
+            runtime.tasks.deinit(runtime.alloc);
+        }
+        return prompt;
+    }
+};
+
 const CmdRes = enum {
     unhandled,
     handled,
@@ -5495,6 +5596,7 @@ fn handleSlashCommand(
                 \\  /tree              List sessions
                 \\  /fork [id]         Fork session
                 \\  /compact           Compact session
+                \\  /goal [objective|status|continue|clear]  Work toward a goal with todo
                 \\  /reload            Reload MCP, LSP, plugins, skills and context
                 \\  /login             Login (OAuth/API key)
                 \\  /logout            Logout

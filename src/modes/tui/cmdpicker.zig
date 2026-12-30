@@ -46,6 +46,7 @@ pub const cmds = [_]Cmd{
     .{ .name = "tree", .desc = "List sessions" },
     .{ .name = "upgrade", .desc = "Self-update" },
     .{ .name = "bg", .desc = "Background jobs" },
+    .{ .name = "goal", .desc = "Start, inspect, continue or clear a goal with todo" },
 };
 
 /// Max visible rows in the dropdown (pi uses 5).
@@ -312,7 +313,7 @@ test "update empty prefix returns all" {
     };
     try oh.snap(@src(),
         \\modes.tui.cmdpicker.test.update empty prefix returns all.Snap
-        \\  .n: u8 = 26
+        \\  .n: u8 = 31
         \\  .sel: u8 = 0
     ).expectEqual(Snap{
         .n = cp.n,
@@ -389,8 +390,8 @@ test "up wraps to bottom" {
     };
     try oh.snap(@src(),
         \\modes.tui.cmdpicker.test.up wraps to bottom.Snap
-        \\  .sel: usize = 25
-        \\  .scroll: u8 = 21
+        \\  .sel: usize = 30
+        \\  .scroll: u8 = 26
     ).expectEqual(Snap{
         .sel = cp.sel,
         .scroll = cp.scroll,

@@ -8,6 +8,7 @@ command help, and use `/hotkeys` for key bindings.
 | Start or inspect a conversation | `/new`, `/session`, `/name <name>`, `/tree` |
 | Resume or branch | `/resume [id]`, `/fork [id]` |
 | Summarize context | `/compact` |
+| Work toward a goal with todo | `/goal <objective>`, `/goal [status]`, `/goal continue`, `/goal clear` |
 | Copy, export, or publish | `/copy`, `/export [path]`, `/share` |
 | Model, provider, and tools | `/model [id]`, `/provider [id]`, `/tools [all\|none\|names]` |
 | Authentication | `/login`, `/logout` |
@@ -29,6 +30,16 @@ By default, each working directory has its own subdirectory under
 Older sessions in the shared store can still be opened with an explicit JSONL
 path or `--session-dir ~/.pz/sessions`.
 Use `--no-session` to disable persistence.
+
+## Goal mode
+
+Enter `/goal <objective>` to start a turn that asks the agent to plan, work,
+verify, and track its steps with the `todo` tool. Starting a new goal replaces
+the current todo list. Use `/goal` or `/goal status` to see the goal and its
+steps, `/goal continue` to start another turn on the same goal, and `/goal clear`
+to remove the goal and its list. The agent does not start extra turns by itself.
+The active goal is kept in memory and is cleared when you switch sessions or
+exit pz. Goal mode requires the `todo` tool to be enabled.
 
 ## Shell and background jobs
 
